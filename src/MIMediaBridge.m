@@ -225,10 +225,14 @@ static NSError *MIBridgeError(NSInteger code, NSString *msg) {
 
 + (NSInteger)extractFourDigitYearFromMetadataItem:(AVMetadataItem *)item {
     NSString *value = [item.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([value rangeOfString:@"^[0-9]{1,4}($|[-/ ])" options:NSRegularExpressionSearch].location == 0 && value.length) {
+    if (value.length && [value rangeOfString:@"^([0-9]{1,4}$|[0-9]{4}[-/ ])" options:NSRegularExpressionSearch].location == 0) {
         return value.integerValue;
     }
-    NSInteger year = item.numberValue.integerValue;
+    if (value.length && [value rangeOfString:@"^[0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{4}$"
+                                   options:NSRegularExpressionSearch].location == 0) {
+        return [[value substringFromIndex:value.length - 4] integerValue];
+    }
+    NSInteger year = value.length ? 0 : item.numberValue.integerValue;
     if (item.dateValue) {
         NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
         calendar.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
