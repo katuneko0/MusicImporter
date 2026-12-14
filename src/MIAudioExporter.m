@@ -26,7 +26,7 @@ static NSData *MINumberPair(NSInteger number, NSInteger total, BOOL isDisc) {
     add(AVMetadataIdentifieriTunesMetadataSongName, track.title, text);
     add(AVMetadataIdentifieriTunesMetadataArtist, track.artist, text);
     add(AVMetadataIdentifieriTunesMetadataAlbum, track.album, text);
-    add(AVMetadataIdentifieriTunesMetadataAlbumArtist, track.albumArtist, text);
+    add(AVMetadataIdentifieriTunesMetadataAlbumArtist, track.albumArtist.length ? track.albumArtist : track.artist, text);
     add(AVMetadataIdentifieriTunesMetadataComposer, track.composer, text);
     add(AVMetadataIdentifieriTunesMetadataUserGenre, track.genre, text);
     if (track.year) add(AVMetadataIdentifieriTunesMetadataReleaseDate, @(track.year).stringValue, text);
