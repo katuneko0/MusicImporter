@@ -436,16 +436,27 @@
     self.previewButton.configuration = config;
 }
 
+- (void)pausePreview {
+    if (!self.player) return;
+    [self.player pause];
+    [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+    [self updatePreviewButton];
+}
+
 - (void)togglePreview {
     if (self.player.playing) {
-        [self.player pause];
+        [self pausePreview];
+        return;
     } else {
         if (!self.player && self.tracks.firstObject.sourcePath.length) {
             NSURL *url = [NSURL fileURLWithPath:self.tracks.firstObject.sourcePath];
             self.player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:nil];
             self.player.delegate = self;
         }
-        if (![self.player play]) {
+        AVAudioSession *session = AVAudioSession.sharedInstance;
+        if (!self.player || ![session setCategory:AVAudioSessionCategoryPlayback error:nil] ||
+            ![session setActive:YES error:nil] || ![self.player play]) {
+            [self pausePreview];
             [MIIslandToast showType:MIIslandToastTypeError title:@"再生できませんでした" message:@"この音声は試聴できません。"];
         }
     }
@@ -455,13 +466,12 @@
 - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
     (void)flag;
     player.currentTime = 0;
-    [self updatePreviewButton];
+    [self pausePreview];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    [self.player pause];
-    if (self.previewButton) [self updatePreviewButton];
+    [self pausePreview];
 }
 
 #pragma mark - Actions
