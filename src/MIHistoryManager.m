@@ -173,6 +173,52 @@ static BOOL MIWriteDataAtomicallyPOSIX(NSData *data, NSString *destPath, NSError
     return [self saveEntries:updated toPath:plistPath error:error];
 }
 
++ (BOOL)appendEntriesIfAbsent:(NSArray<MIHistoryEntry *> *)entries
+                       toPath:(NSString *)plistPath
+                outAddedCount:(NSUInteger *)outAddedCount
+                        error:(NSError **)error {
+    if (outAddedCount) *outAddedCount = 0;
+    if (!entries.count) {
+        return YES;
+    }
+
+    NSArray<MIHistoryEntry *> *existing = [self loadEntriesFromPath:plistPath];
+    NSMutableSet<NSNumber *> *seenPIDs = [NSMutableSet set];
+    for (MIHistoryEntry *e in existing) {
+        [seenPIDs addObject:[NSNumber numberWithLongLong:e.itemPID]];
+    }
+
+    int64_t nowEpoch = (int64_t)llround([[NSDate date] timeIntervalSince1970]);
+    NSMutableArray<MIHistoryEntry *> *toPrepend = [NSMutableArray array];
+    for (MIHistoryEntry *cand in entries) {
+        if (!cand || cand.itemPID == 0) continue;
+        NSNumber *pidKey = [NSNumber numberWithLongLong:cand.itemPID];
+        if ([seenPIDs containsObject:pidKey]) continue;
+        [seenPIDs addObject:pidKey];
+        if (cand.importedAtEpoch <= 0) {
+            cand.importedAtEpoch = nowEpoch;
+        }
+        [toPrepend addObject:cand];
+    }
+
+    if (!toPrepend.count) {
+        return YES;
+    }
+
+    NSMutableArray<MIHistoryEntry *> *updated = [NSMutableArray array];
+    for (MIHistoryEntry *e in toPrepend) {
+        [updated addObject:e];
+    }
+    for (MIHistoryEntry *e in existing) {
+        [updated addObject:e];
+    }
+    if (![self saveEntries:updated toPath:plistPath error:error]) {
+        return NO;
+    }
+    if (outAddedCount) *outAddedCount = toPrepend.count;
+    return YES;
+}
+
 + (BOOL)removeEntryWithItemPID:(int64_t)itemPID
                       fromPath:(NSString *)plistPath
                          error:(NSError **)error {

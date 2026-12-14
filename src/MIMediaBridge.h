@@ -12,6 +12,8 @@
 #import "MILogger.h"
 #import "MIBackupManager.h"
 #import "MIHistoryManager.h"
+#import "MIDiagnostics.h"
+#import "MISigningDetector.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -65,6 +67,15 @@ extern NSString *const kMIExpectedDBPath;
                       outRestoredInfo:(MIBackupInfo * _Nullable * _Nullable)outInfo
                   outIntegritySummary:(NSString * _Nullable * _Nullable)outIntegrity
                                 error:(NSError * _Nullable * _Nullable)error;
+
+/// Runs read-only self-diagnostics across signing info and imported history tracks
+/// using SQLITE_OPEN_READONLY and SELECT queries only (no writes or backups).
++ (MIDiagnosticsReport *)runReadOnlyDiagnosticsWithSigningInfo:(nullable MISigningInfo *)signingInfo;
+
+/// Restores selected detected candidates into the in-app history plist ONLY (never modifies DB).
++ (BOOL)restoreDiagnosticCandidates:(NSArray<MIDetectedCandidateItem *> *)candidates
+                      outAddedCount:(nullable NSUInteger *)outAddedCount
+                              error:(NSError * _Nullable * _Nullable)error;
 
 @end
 

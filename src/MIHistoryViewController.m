@@ -7,10 +7,13 @@
 #import "MIHistoryViewController.h"
 #import "MIHistoryManager.h"
 #import "MIMediaBridge.h"
+#import "MIDiagnosticsViewController.h"
+#import "MIIslandToast.h"
 
 @interface MIHistoryViewController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong, nullable) MILogger *logger;
 @property (nonatomic, strong) dispatch_queue_t workQueue;
+@property (nonatomic, strong, nullable) MISigningInfo *signingInfo;
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, strong) NSMutableArray<MIHistoryEntry *> *entries;
@@ -21,10 +24,17 @@
 @implementation MIHistoryViewController
 
 - (instancetype)initWithLogger:(MILogger *)logger workQueue:(dispatch_queue_t)workQueue {
+    return [self initWithLogger:logger workQueue:workQueue signingInfo:nil];
+}
+
+- (instancetype)initWithLogger:(MILogger *)logger
+                     workQueue:(dispatch_queue_t)workQueue
+                   signingInfo:(MISigningInfo *)signingInfo {
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
         _logger = logger;
         _workQueue = workQueue ?: dispatch_queue_create("com.katuneko.musicimporter.history", DISPATCH_QUEUE_SERIAL);
+        _signingInfo = signingInfo;
         _entries = [NSMutableArray array];
         _dateFormatter = [[NSDateFormatter alloc] init];
         _dateFormatter.dateFormat = @"yyyy/MM/dd HH:mm";
@@ -37,6 +47,11 @@
     self.title = @"インポート履歴";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"自己診断"
+                                                                              style:UIBarButtonItemStylePlain
+                                                                             target:self
+                                                                             action:@selector(onTapDiagnostics:)];
 
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -112,12 +127,11 @@
     [self.tableView reloadData];
 }
 
-- (void)showAlertTitle:(NSString *)title message:(NSString *)message {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
-                                                                message:message
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
+- (void)onTapDiagnostics:(id)sender {
+    (void)sender;
+    MIDiagnosticsViewController *vc = [[MIDiagnosticsViewController alloc] initWithSigningInfo:self.signingInfo
+                                                                                     workQueue:self.workQueue];
+    [self.navigationController pushViewController:vc animated:YES];
 }
 
 #pragma mark - UITableViewDataSource & Delegate
@@ -180,6 +194,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
                    completion:(void (^)(BOOL))completionHandler {
     self.busyOverlay.hidden = NO;
     self.navigationItem.hidesBackButton = YES;
+    self.navigationItem.rightBarButtonItem.enabled = NO;
 
     dispatch_async(self.workQueue, ^{
         BOOL siriGuide = NO;
@@ -191,18 +206,22 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.busyOverlay.hidden = YES;
             self.navigationItem.hidesBackButton = NO;
+            self.navigationItem.rightBarButtonItem.enabled = YES;
 
             if (ok) {
                 completionHandler(YES);
                 [self reloadHistory];
-                [self showAlertTitle:@"削除しました"
-                             message:@"ミュージックアプリを開き直すと変更が反映されます。"];
+                [MIIslandToast showType:MIIslandToastTypeSuccess
+                                  title:@"削除しました"
+                                message:@"ミュージックアプリを開き直すと変更が反映されます。"];
             } else {
                 completionHandler(NO);
                 NSString *msg = siriGuide
                     ? @"設定でSiriをオンにしてからもう一度お試しください。\n改善しない場合は、しばらく待ってから再度お試しください。"
                     : (err.localizedDescription ?: @"削除に失敗しました。もう一度お試しください。");
-                [self showAlertTitle:@"削除できませんでした" message:msg];
+                [MIIslandToast showType:MIIslandToastTypeError
+                                  title:@"削除できませんでした"
+                                message:msg];
                 (void)indexPath;
             }
         });

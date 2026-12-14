@@ -6,6 +6,7 @@
 
 #import "MITrackEditorViewController.h"
 #import "MIMediaBridge.h"
+#import "MIIslandToast.h"
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -465,11 +466,9 @@
                     self.editedArtworkJPEGData = jpeg;
                     [self refreshArtworkPreview];
                 } else {
-                    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"画像を読み込めませんでした"
-                                                                                message:@"別の画像をお選びください。"
-                                                                         preferredStyle:UIAlertControllerStyleAlert];
-                    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-                    [self presentViewController:ac animated:YES completion:nil];
+                    [MIIslandToast showType:MIIslandToastTypeError
+                                      title:@"画像を読み込めませんでした"
+                                    message:@"別の画像をお選びください。"];
                 }
             });
         }];
@@ -499,11 +498,9 @@
         self.editedArtworkJPEGData = jpeg;
         [self refreshArtworkPreview];
     } else {
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"画像を読み込めませんでした"
-                                                                    message:@"JPEG・PNG などの画像ファイルをお選びください。"
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:ac animated:YES completion:nil];
+        [MIIslandToast showType:MIIslandToastTypeError
+                          title:@"画像を読み込めませんでした"
+                        message:@"JPEG・PNG などの画像ファイルをお選びください。"];
     }
 }
 

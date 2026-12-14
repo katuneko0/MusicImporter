@@ -2,7 +2,3 @@ packages/*.ipa
 packages/*.zip
 .DS_Store
 *.o
-packages/
-BRIEF*.md
-device/
-agy-run*.log

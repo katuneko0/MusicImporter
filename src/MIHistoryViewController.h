@@ -6,6 +6,7 @@
 
 #import <UIKit/UIKit.h>
 #import "MILogger.h"
+#import "MISigningDetector.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -13,6 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithLogger:(nullable MILogger *)logger
                      workQueue:(dispatch_queue_t)workQueue;
+
+- (instancetype)initWithLogger:(nullable MILogger *)logger
+                     workQueue:(dispatch_queue_t)workQueue
+                   signingInfo:(nullable MISigningInfo *)signingInfo;
 
 @end
 

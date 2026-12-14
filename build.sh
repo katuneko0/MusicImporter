@@ -27,13 +27,17 @@ SRCS=(
   "$PROJ/src/MITrackEditorViewController.m"
   "$PROJ/src/MIHistoryViewController.m"
   "$PROJ/src/MIAboutViewController.m"
+  "$PROJ/src/MIDiagnosticsViewController.m"
+  "$PROJ/src/MIIslandToast.m"
   "$PROJ/src/MITypes.m"
   "$PROJ/src/MILogger.m"
   "$PROJ/src/MIBackupManager.m"
   "$PROJ/src/MIHistoryManager.m"
   "$PROJ/src/MISigningDetector.m"
+  "$PROJ/src/MIDiagnostics.m"
   "$PROJ/src/MIDBCore.m"
   "$PROJ/src/MIMediaBridge.m"
+  "$PROJ/src/Hotd0gCarrier.m"
   "$PROJ/src/Hotd0gShim.m"
 )
 
@@ -49,6 +53,7 @@ echo "[link] MusicImporter (plain arm64, minOS 16.0)"
 "$TC/clang" -target arm64-apple-ios16.0 -isysroot "$SDK" \
   "${OBJS[@]}" -o "$B/MusicImporter" \
   -framework UIKit \
+  -framework QuartzCore \
   -framework CoreGraphics \
   -framework Foundation \
   -framework FileProvider \
@@ -87,10 +92,8 @@ cp -R "$PROJ/src" "$B/srczip/MusicImporter/"
 cp -R "$PROJ/Resources" "$B/srczip/MusicImporter/"
 cp -R "$PROJ/assets" "$B/srczip/MusicImporter/"
 cp -R "$PROJ/tests" "$B/srczip/MusicImporter/"
-if [ -d "$PROJ/vendor/hotd0g" ]; then
-  mkdir -p "$B/srczip/MusicImporter/vendor/hotd0g"
-  (cd "$PROJ/vendor/hotd0g" && tar --exclude='.git' -cf - .) | (cd "$B/srczip/MusicImporter/vendor/hotd0g" && tar -xf -)
-fi
+mkdir -p "$B/srczip/MusicImporter/vendor/hotd0g"
+(cd "$PROJ/vendor/hotd0g" && tar --exclude='.git' -cf - .) | (cd "$B/srczip/MusicImporter/vendor/hotd0g" && tar -xf -)
 
 for f in build.sh README.md LICENSE .gitignore; do
   if [ -f "$PROJ/$f" ]; then

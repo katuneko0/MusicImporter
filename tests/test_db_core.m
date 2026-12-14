@@ -19,6 +19,8 @@
 #import "MIBackupManager.h"
 #import "MIHistoryManager.h"
 #import "MISigningDetector.h"
+#import "MIDiagnostics.h"
+#import "Hotd0gCarrier.h"
 #import "MIDBCore.h"
 
 static int gPassCount = 0;
@@ -1460,9 +1462,604 @@ static void test_signing_profile_parsing_and_classification(void) {
     TEST_PASS("test_signing_profile_parsing_and_classification");
 }
 
+static void test_readonly_diagnostics_and_db_unchanged(void) {
+    NSString *tmp = MakeTempDir(@"mi-v101-diag");
+    NSString *mediaRoot = [tmp stringByAppendingPathComponent:@"Media"];
+    NSString *dlDir = [[mediaRoot stringByAppendingPathComponent:@"Music"] stringByAppendingPathComponent:@"Downloads"];
+    NSString *artOrigDir = [[[mediaRoot stringByAppendingPathComponent:@"iTunes_Control"] stringByAppendingPathComponent:@"iTunes"] stringByAppendingPathComponent:@"Artwork/Originals/AA"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dlDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    [[NSFileManager defaultManager] createDirectoryAtPath:artOrigDir withIntermediateDirectories:YES attributes:nil error:NULL];
+
+    NSString *tmplAudio = [dlDir stringByAppendingPathComponent:@"tmpl-diag.m4a"];
+    CreateDummyFile(tmplAudio, "DIAGM4A");
+
+    NSString *tmplArtFile = [artOrigDir stringByAppendingPathComponent:@"tok-1.jpg"];
+    CreateDummyFile(tmplArtFile, "TEMPLATE-JPEG-BYTES");
+    const unsigned char jpgHdr[] = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00 };
+
+    NSString *dbPath = [[mediaRoot stringByAppendingPathComponent:@"iTunes_Control/iTunes"] stringByAppendingPathComponent:@"MediaLibrary.sqlitedb"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[dbPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:NULL];
+    BuildDeviceDDLFixture(dbPath, YES, NO);
+    sqlite3 *seedDB = NULL;
+    assert(sqlite3_open(dbPath.fileSystemRepresentation, &seedDB) == SQLITE_OK);
+    SeedRealDeviceItem(seedDB, 3040241, "Template Diag Artwork", "912c5abb.movpkg", "m4a", 1836069985, 256, 0, 200, 200, 0, 1, 8);
+    sqlite3_close(seedDB);
+
+    MILogger *logger = [[MILogger alloc] initWithLogFilePath:[tmp stringByAppendingPathComponent:@"test.log"]];
+
+    MITrackMetadata *m1 = [[MITrackMetadata alloc] init];
+    m1.title = @"Diag With Art";
+    m1.artist = @"Diag Artist 1";
+    m1.album = @"Diag Album 1";
+    m1.durationSeconds = 120.0;
+    m1.trackNumber = 1;
+    m1.fileSize = 2222;
+    m1.bitRateBps = 256000;
+    m1.sampleRateHz = 44100;
+    m1.sourcePath = @"/tmp/a.mp3";
+    m1.artworkJPEGData = [NSData dataWithBytes:jpgHdr length:sizeof(jpgHdr)];
+
+    MIDBInsertResult *r1 = [MIDBCore insertTrackWithMetadata:m1
+                                                databasePath:dbPath
+                                              targetLocation:@"Music/Downloads/diag1.mp3"
+                                    preferredTemplateItemPID:3040241
+                                        usedFallbackLocation:NO
+                                                   mediaRoot:mediaRoot
+                                                  grantBlock:nil
+                                       forceFailBeforeCommit:NO
+                                                      logger:logger];
+    TEST_ASSERT(r1.succeeded && r1.artworkRegistered, "track 1 inserted with artwork");
+
+    MITrackMetadata *m2 = [[MITrackMetadata alloc] init];
+    m2.title = @"Diag No Art";
+    m2.artist = @"Diag Artist 2";
+    m2.album = @"Diag Album 2";
+    m2.durationSeconds = 180.0;
+    m2.trackNumber = 1;
+    m2.fileSize = 3333;
+    m2.bitRateBps = 192000;
+    m2.sampleRateHz = 44100;
+    m2.sourcePath = @"/tmp/b.m4a";
+    m2.artworkJPEGData = nil;
+
+    MIDBInsertResult *r2 = [MIDBCore insertTrackWithMetadata:m2
+                                                databasePath:dbPath
+                                              targetLocation:@"Music/Downloads/diag2.m4a"
+                                    preferredTemplateItemPID:3040241
+                                        usedFallbackLocation:NO
+                                                   mediaRoot:mediaRoot
+                                                  grantBlock:nil
+                                       forceFailBeforeCommit:NO
+                                                      logger:logger];
+    TEST_ASSERT(r2.succeeded && !r2.artworkRegistered, "track 2 inserted without artwork");
+
+    MIHistoryEntry *e1 = [[MIHistoryEntry alloc] init];
+    e1.title = r1.verifiedTitle ?: m1.title;
+    e1.artist = m1.artist;
+    e1.album = m1.album;
+    e1.itemPID = r1.itemPID;
+    e1.storedLocation = r1.storedLocation;
+    e1.importedAtEpoch = 1700000100;
+
+    MIHistoryEntry *e2 = [[MIHistoryEntry alloc] init];
+    e2.title = r2.verifiedTitle ?: m2.title;
+    e2.artist = m2.artist;
+    e2.album = m2.album;
+    e2.itemPID = r2.itemPID;
+    e2.storedLocation = r2.storedLocation;
+    e2.importedAtEpoch = 1700000200;
+
+    MIHistoryEntry *eMissing = [[MIHistoryEntry alloc] init];
+    eMissing.title = @"Missing Track";
+    eMissing.artist = @"Ghost Artist";
+    eMissing.album = @"Ghost Album";
+    eMissing.itemPID = 999999999LL;
+    eMissing.storedLocation = @"Music/Downloads/missing.mp3";
+    eMissing.importedAtEpoch = 1700000300;
+
+    NSArray<MIHistoryEntry *> *history = @[ eMissing, e2, e1 ];
+
+    // Capture exact DB file bytes & stat before diagnostics
+    struct stat stBefore;
+    TEST_ASSERT(stat(dbPath.fileSystemRepresentation, &stBefore) == 0, "stat before ok");
+    NSData *bytesBefore = [NSData dataWithContentsOfFile:dbPath options:0 error:nil];
+    TEST_ASSERT(bytesBefore.length > 0, "read before bytes");
+
+    MISigningInfo *devSign = [MISigningDetector classifyWithProfileDictionary:@{
+        @"ProvisionedDevices": @[ @"DEV-1" ],
+        @"ExpirationDate": [NSDate dateWithTimeIntervalSince1970:1800000000]
+    } entitlements:@{ @"get-task-allow": [NSNumber numberWithBool:YES] }];
+
+    // 1. Run direct SQLITE_OPEN_READONLY (tempCopyDir = nil) and verify results + DB non-modification
+    MIDiagnosticsReport *repDirect = [MIDiagnostics inspectHistoryEntries:history
+                                                              databasePath:dbPath
+                                                               tempCopyDir:nil
+                                                     preflightErrorMessage:nil
+                                                                appVersion:@"1.0.1"
+                                                               signingInfo:devSign];
+    TEST_ASSERT(repDirect.dbReachable, "direct readonly DB inspection succeeds");
+    TEST_ASSERT(repDirect.dbErrorMessage == nil, "no DB error");
+    TEST_ASSERT([repDirect.signingTypeKey isEqualToString:@"development"], "signing key is development");
+    TEST_ASSERT([repDirect.signingDisplayLabel rangeOfString:@"development"].location != NSNotFound, "label contains development");
+    TEST_ASSERT(![repDirect.expirationDisplayText isEqualToString:@"なし"], "expiration formatted");
+    TEST_ASSERT(repDirect.trackItems.count == 3, "all 3 history tracks present");
+
+    MIDiagnosticTrackItem *dMissing = [repDirect.trackItems objectAtIndex:0];
+    MIDiagnosticTrackItem *dNoArt = [repDirect.trackItems objectAtIndex:1];
+    MIDiagnosticTrackItem *dWithArt = [repDirect.trackItems objectAtIndex:2];
+
+    TEST_ASSERT(dMissing.dbChecked && !dMissing.dbRowExists && !dMissing.hasArtwork, "missing track reports dbRowExists=NO");
+    TEST_ASSERT([dMissing.dbRowStatusText isEqualToString:@"なし"], "missing db row text");
+    TEST_ASSERT(dNoArt.dbChecked && dNoArt.dbRowExists && !dNoArt.hasArtwork, "no-art track reports dbRowExists=YES, hasArtwork=NO");
+    TEST_ASSERT([[dNoArt artworkStatusText] isEqualToString:@"なし"], "no-art text");
+    TEST_ASSERT(dWithArt.dbChecked && dWithArt.dbRowExists && dWithArt.hasArtwork && dWithArt.hasArtworkFileRow,
+                "art track reports dbRowExists=YES, hasArtwork=YES");
+    TEST_ASSERT([[dWithArt artworkStatusText] isEqualToString:@"あり"], "with-art text");
+
+    struct stat stAfterDirect;
+    TEST_ASSERT(stat(dbPath.fileSystemRepresentation, &stAfterDirect) == 0, "stat after direct ok");
+    NSData *bytesAfterDirect = [NSData dataWithContentsOfFile:dbPath options:0 error:nil];
+    TEST_ASSERT(stAfterDirect.st_size == stBefore.st_size && stAfterDirect.st_mtime == stBefore.st_mtime,
+                "DB size and mtime completely unchanged after direct readonly inspection");
+    TEST_ASSERT(bytesAfterDirect.length == bytesBefore.length &&
+                memcmp(bytesAfterDirect.bytes, bytesBefore.bytes, bytesBefore.length) == 0,
+                "DB bytes byte-for-byte identical after direct readonly inspection");
+    TEST_ASSERT(access([dbPath stringByAppendingString:@"-wal"].fileSystemRepresentation, F_OK) != 0,
+                "no -wal file created by readonly diagnostics");
+    TEST_ASSERT(access([dbPath stringByAppendingString:@"-shm"].fileSystemRepresentation, F_OK) != 0,
+                "no -shm file created by readonly diagnostics");
+
+    // 2. Run snapshot-copy SQLITE_OPEN_READONLY mode (used on iOS) and verify cleanup + DB non-modification
+    NSString *snapRoot = [tmp stringByAppendingPathComponent:@"ro-snaps"];
+    MIDiagnosticsReport *repSnap = [MIDiagnostics inspectHistoryEntries:history
+                                                            databasePath:dbPath
+                                                             tempCopyDir:snapRoot
+                                                   preflightErrorMessage:nil
+                                                              appVersion:@"1.0.1"
+                                                             signingInfo:devSign];
+    TEST_ASSERT(repSnap.dbReachable && repSnap.trackItems.count == 3, "snapshot readonly DB inspection succeeds");
+    NSArray<NSString *> *leftover = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:snapRoot error:NULL];
+    TEST_ASSERT(leftover != nil && leftover.count == 0, "temporary snapshot subdir cleaned up");
+
+    struct stat stAfterSnap;
+    TEST_ASSERT(stat(dbPath.fileSystemRepresentation, &stAfterSnap) == 0, "stat after snap ok");
+    NSData *bytesAfterSnap = [NSData dataWithContentsOfFile:dbPath options:0 error:nil];
+    TEST_ASSERT(stAfterSnap.st_size == stBefore.st_size && stAfterSnap.st_mtime == stBefore.st_mtime,
+                "DB size and mtime unchanged after snapshot inspection");
+    TEST_ASSERT(bytesAfterSnap.length == bytesBefore.length &&
+                memcmp(bytesAfterSnap.bytes, bytesBefore.bytes, bytesBefore.length) == 0,
+                "DB bytes byte-for-byte identical after snapshot inspection");
+
+    // 3. Export text formatting checks (must not assert SideStore/AltStore origin)
+    NSString *reportTxt = [repDirect formattedReportText];
+    TEST_ASSERT([reportTxt rangeOfString:@"MusicImporter 1.0.1 自己診断レポート"].location != NSNotFound, "report header");
+    TEST_ASSERT([reportTxt rangeOfString:@"開発署名 (development)"].location != NSNotFound, "report shows signing type");
+    TEST_ASSERT([reportTxt rangeOfString:@"SideStore"].location == NSNotFound &&
+                [reportTxt rangeOfString:@"AltStore"].location == NSNotFound,
+                "diagnostics wording must not assert SideStore/AltStore origin");
+    TEST_ASSERT([reportTxt rangeOfString:@"Diag With Art / Diag Artist 1"].location != NSNotFound, "track 1 title/artist in report");
+    TEST_ASSERT([reportTxt rangeOfString:@"DB行: あり  |  アートワーク: あり"].location != NSNotFound, "track 1 status in report");
+    TEST_ASSERT([reportTxt rangeOfString:@"DB行: あり  |  アートワーク: なし"].location != NSNotFound, "track 2 status in report");
+    TEST_ASSERT([reportTxt rangeOfString:@"Missing Track / Ghost Artist"].location != NSNotFound, "missing track in report");
+
+    // 4. Distribution / Other signing labels and DB unreachable fallback (no crash, Japanese error)
+    MISigningInfo *distSign = [MISigningDetector classifyWithProfileDictionary:@{
+        @"ProvisionsAllDevices": [NSNumber numberWithBool:YES]
+    } entitlements:@{ @"get-task-allow": [NSNumber numberWithBool:NO] }];
+    MIDiagnosticsReport *repErr = [MIDiagnostics inspectHistoryEntries:history
+                                                           databasePath:nil
+                                                            tempCopyDir:nil
+                                                  preflightErrorMessage:@"ミュージックライブラリへのアクセス権を取得できませんでした。"
+                                                             appVersion:@"1.0.1"
+                                                            signingInfo:distSign];
+    TEST_ASSERT(!repErr.dbReachable && repErr.dbErrorMessage.length > 0, "unreachable DB populates error");
+    TEST_ASSERT([repErr.signingTypeKey isEqualToString:@"distribution"], "distribution key");
+    TEST_ASSERT([repErr.expirationDisplayText isEqualToString:@"なし"], "absent expiration renders なし");
+    TEST_ASSERT(repErr.trackItems.count == 3 && ![[repErr.trackItems objectAtIndex:0] dbChecked], "tracks marked unchecked cleanly");
+    NSString *errTxt = [repErr formattedReportText];
+    TEST_ASSERT([errTxt rangeOfString:@"配布署名 (distribution)"].location != NSNotFound, "distribution label in report");
+    TEST_ASSERT([errTxt rangeOfString:@"状態: 到達失敗"].location != NSNotFound, "failure state in report");
+    TEST_ASSERT([errTxt rangeOfString:@"不明（DB未接続）"].location != NSNotFound, "unchecked track text in report");
+
+    MISigningInfo *otherSign = [MISigningDetector classifyWithProfileDictionary:nil entitlements:nil];
+    MIDiagnosticsReport *repBadPath = [MIDiagnostics inspectHistoryEntries:@[]
+                                                               databasePath:[tmp stringByAppendingPathComponent:@"nonexistent.sqlitedb"]
+                                                                tempCopyDir:nil
+                                                      preflightErrorMessage:nil
+                                                                 appVersion:@"1.0.1"
+                                                                signingInfo:otherSign];
+    TEST_ASSERT(!repBadPath.dbReachable && repBadPath.dbErrorMessage.length > 0, "nonexistent DB path fails cleanly without crash");
+    TEST_ASSERT([repBadPath.signingTypeKey isEqualToString:@"other"], "other key");
+    TEST_ASSERT([[repBadPath formattedReportText] rangeOfString:@"取り込み履歴はありません"].location != NSNotFound, "empty history note");
+
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+    TEST_PASS("test_readonly_diagnostics_and_db_unchanged");
+}
+
+static void test_candidate_detection_and_history_restore(void) {
+    NSString *tmp = MakeTempDir(@"mi-v101-restore");
+    NSString *mediaRoot = [tmp stringByAppendingPathComponent:@"Media"];
+    NSString *dlDir = [[mediaRoot stringByAppendingPathComponent:@"Music"] stringByAppendingPathComponent:@"Downloads"];
+    NSString *dbPath = [[mediaRoot stringByAppendingPathComponent:@"iTunes_Control/iTunes"] stringByAppendingPathComponent:@"MediaLibrary.sqlitedb"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dlDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[dbPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:NULL];
+
+    BuildDeviceDDLFixture(dbPath, YES, NO);
+
+    sqlite3 *db = NULL;
+    assert(sqlite3_open(dbPath.fileSystemRepresentation, &db) == SQLITE_OK);
+
+    // 1. Seed valid MusicImporter-style tracks:
+    //    - 4001: Music/Downloads/ABCDEFGH.mp3 (in_my_library=1, unprotected, with artwork, physical file present)
+    //    - 4002: IJKLMNOP.M4A (bare under base_location 250, uppercase ext, no artwork, NO physical file on disk)
+    //    - 4003: F00/QRSTUVWX.AaC (already in history plist, with date_added=0 sentinel)
+    SeedRealDeviceItem(db, 4001, "Valid Track One", "Music/Downloads/ABCDEFGH.mp3", "MP3", 778924083, 256, 180000, 250, 250, 0, 0, 0);
+    SeedRealDeviceItem(db, 4002, "Valid Track Two", "IJKLMNOP.M4A", "m4a", 1836069985, 256, 210000, 250, 250, 0, 0, 0);
+    SeedRealDeviceItem(db, 4003, "Already History Track", "F00/QRSTUVWX.AaC", "aac", 1836069985, 256, 150000, 0, 0, 0, 0, 0);
+    // Attach artwork to 4001
+    ExecSQLOrDie(db, "INSERT INTO artwork VALUES ('tok-4001', 1, 'Artwork/Originals/AA/tok-4001.jpg', 1, NULL, 0);");
+    ExecSQLOrDie(db, "INSERT INTO artwork_token VALUES (4001, 'tok-4001', 1, 1, 1, 0, '', '', '', '', '', '', '', -1, -1);");
+    ExecSQLOrDie(db, "INSERT INTO best_artwork_token VALUES (4001, 1, 1, 'tok-4001', '', 0, 0);");
+    // Give 4003 date_added = 0 so restore falls back to current time
+    ExecSQLOrDie(db, "UPDATE item SET date_added = 0 WHERE item_pid = 4003;");
+
+    // 2. Seed non-matching tracks that MUST be excluded:
+    //    - 4004: 4-char stem ("ABCD.mp3")
+    //    - 4005: .movpkg ("ABCDEFGH.movpkg")
+    //    - 4006: out of library (in_my_library = 0) ("ZYXWVUTS.mp3")
+    //    - 4007: protected in item_state (is_protected = 1) ("PROTECTD.mp3")
+    //    - 4008: protected/subscription in item_store (is_subscription = 1) ("SUBSCRPT.m4a")
+    //    - 4009: lowercase stem ("abcdefgh.mp3")
+    //    - 4010: mixed-case stem ("Abcdefgh.aac")
+    //    - 4011: digit in stem ("ABCDEFG1.mp3")
+    SeedRealDeviceItem(db, 4004, "Four Char Name", "Music/Downloads/ABCD.mp3", "MP3", 778924083, 256, 180000, 250, 250, 0, 0, 0);
+    SeedRealDeviceItem(db, 4005, "HLS Movpkg", "ABCDEFGH.movpkg", "m4a", 1836069985, 256, 180000, 200, 200, 0, 0, 0);
+    SeedRealDeviceItem(db, 4006, "Out Of Library", "Music/Downloads/ZYXWVUTS.mp3", "MP3", 778924083, 256, 180000, 250, 250, 0, 0, 0);
+    ExecSQLOrDie(db, "UPDATE item SET in_my_library = 0 WHERE item_pid = 4006;");
+    SeedRealDeviceItem(db, 4007, "DRM Protected", "Music/Downloads/PROTECTD.mp3", "MP3", 778924083, 256, 180000, 250, 250, 1, 0, 0);
+    SeedRealDeviceItem(db, 4008, "Apple Music Sub", "Music/Downloads/SUBSCRPT.m4a", "m4a", 1836069985, 256, 180000, 250, 250, 0, 1, 0);
+    SeedRealDeviceItem(db, 4009, "Lowercase Name", "Music/Downloads/abcdefgh.mp3", "MP3", 778924083, 256, 180000, 250, 250, 0, 0, 0);
+    SeedRealDeviceItem(db, 4010, "Mixed Case Name", "Music/Downloads/Abcdefgh.aac", "aac", 1836069985, 256, 180000, 250, 250, 0, 0, 0);
+    SeedRealDeviceItem(db, 4011, "Digit In Name", "Music/Downloads/ABCDEFG1.mp3", "MP3", 778924083, 256, 180000, 250, 250, 0, 0, 0);
+
+    sqlite3_close(db);
+
+    // Create physical file ONLY for 4001 (NOT for 4002)
+    NSString *phys4001 = CreateDummyFile([dlDir stringByAppendingPathComponent:@"ABCDEFGH.mp3"], "MP3BYTES");
+
+    // Existing history plist contains only 4003
+    NSString *histPlist = [tmp stringByAppendingPathComponent:@"import-history.plist"];
+    MIHistoryEntry *pre = [[MIHistoryEntry alloc] init];
+    pre.title = @"Already History Track";
+    pre.artist = @"Existing Artist";
+    pre.album = @"Existing Album";
+    pre.itemPID = 4003;
+    pre.storedLocation = @"F00/QRSTUVWX.AaC";
+    pre.importedAtEpoch = 1700000000;
+    NSError *err = nil;
+    TEST_ASSERT([MIHistoryManager saveEntries:@[ pre ] toPath:histPlist error:&err], "seed history plist");
+
+    // Snapshot DB bytes & mtime BEFORE detection and restore
+    struct stat stBefore;
+    TEST_ASSERT(stat(dbPath.fileSystemRepresentation, &stBefore) == 0, "stat before ok");
+    NSData *dbBytesBefore = [NSData dataWithContentsOfFile:dbPath options:0 error:nil];
+    TEST_ASSERT(dbBytesBefore.length > 0, "db bytes loaded");
+
+    MISigningInfo *devSign = [MISigningDetector classifyWithProfileDictionary:@{
+        @"ProvisionedDevices": @[ @"DEV-1" ]
+    } entitlements:@{ @"get-task-allow": [NSNumber numberWithBool:YES] }];
+
+    NSArray<MIHistoryEntry *> *histBefore = [MIHistoryManager loadEntriesFromPath:histPlist];
+    MIDiagnosticsReport *rep1 = [MIDiagnostics inspectHistoryEntries:histBefore
+                                                         databasePath:dbPath
+                                                          tempCopyDir:nil
+                                                preflightErrorMessage:nil
+                                                           appVersion:@"1.0.1"
+                                                          signingInfo:devSign];
+    TEST_ASSERT(rep1.dbReachable, "diagnostics reachable");
+    TEST_ASSERT(rep1.detectedCandidates.count == 3, "exactly 3 valid candidates detected (4001, 4002, 4003)");
+
+    MIDetectedCandidateItem *c4001 = nil, *c4002 = nil, *c4003 = nil;
+    for (MIDetectedCandidateItem *c in rep1.detectedCandidates) {
+        if (c.itemPID == 4001) c4001 = c;
+        else if (c.itemPID == 4002) c4002 = c;
+        else if (c.itemPID == 4003) c4003 = c;
+    }
+    TEST_ASSERT(c4001 != nil && c4002 != nil && c4003 != nil, "found all 3 expected PIDs");
+
+    // Verify fields of 4001
+    TEST_ASSERT(!c4001.alreadyInHistory, "4001 not yet in history");
+    TEST_ASSERT([c4001.title isEqualToString:@"Valid Track One"], "4001 title");
+    TEST_ASSERT([c4001.artist isEqualToString:@"Existing Artist"], "4001 artist");
+    TEST_ASSERT([c4001.album isEqualToString:@"Existing Album"], "4001 album");
+    TEST_ASSERT(c4001.hasArtwork && c4001.hasArtworkFileRow, "4001 has artwork");
+    TEST_ASSERT([c4001.storedLocation isEqualToString:@"Music/Downloads/ABCDEFGH.mp3"], "4001 storedLocation");
+    TEST_ASSERT(c4001.resolvedFilePath != nil && [c4001.resolvedFilePath isEqualToString:phys4001], "4001 resolved physical filePath");
+    // 800972388 CoreData sec + 978307200 = 1779279588
+    TEST_ASSERT(c4001.importedAtEpoch == 1779279588LL, "4001 date_added converted from CoreData epoch");
+
+    // Verify fields of 4002
+    TEST_ASSERT(!c4002.alreadyInHistory, "4002 not yet in history");
+    TEST_ASSERT([c4002.title isEqualToString:@"Valid Track Two"], "4002 title");
+    TEST_ASSERT(!c4002.hasArtwork, "4002 has no artwork");
+    TEST_ASSERT([c4002.storedLocation isEqualToString:@"IJKLMNOP.M4A"], "4002 bare location preserved");
+    TEST_ASSERT(c4002.resolvedFilePath == nil, "4002 missing file -> resolvedFilePath nil");
+
+    // Verify 4003 is flagged as alreadyInHistory
+    TEST_ASSERT(c4003.alreadyInHistory, "4003 marked alreadyInHistory=YES");
+    TEST_ASSERT(c4003.importedAtEpoch == 0, "4003 zero date_added -> 0 sentinel");
+
+    // Verify export text contains detected candidates section + warning + states
+    NSString *exportTxt = [rep1 formattedReportText];
+    TEST_ASSERT([exportTxt rangeOfString:@"[DBから検出した取り込み候補 (3件)]"].location != NSNotFound, "export has candidate header with count");
+    TEST_ASSERT([exportTxt rangeOfString:@"他の方法で同期した曲が含まれる場合があります"].location != NSNotFound, "export has caution note");
+    TEST_ASSERT([exportTxt rangeOfString:@"Valid Track One / Existing Artist / Existing Album [未登録]"].location != NSNotFound, "export shows 4001");
+    TEST_ASSERT([exportTxt rangeOfString:@"Already History Track / Existing Artist / Existing Album [履歴済み]"].location != NSNotFound, "export shows 4003 履歴済み");
+    TEST_ASSERT([exportTxt rangeOfString:@"IJKLMNOP.M4A"].location != NSNotFound, "export shows location");
+
+    // Restore 4001 and ALSO pass 4003 (alreadyInHistory) -> only 4001 should be added, written ONLY to plist!
+    NSUInteger added1 = 99;
+    NSArray *batch1 = @[ c4001, c4003 ];
+    TEST_ASSERT([MIDiagnostics restoreCandidates:batch1 intoHistoryPath:histPlist outAddedCount:&added1 error:&err], "restore succeeds");
+    TEST_ASSERT(added1 == 1, "only 4001 added (alreadyInHistory 4003 excluded)");
+
+    NSArray<MIHistoryEntry *> *histAfter1 = [MIHistoryManager loadEntriesFromPath:histPlist];
+    TEST_ASSERT(histAfter1.count == 2, "history now has 2 entries (4001 + 4003)");
+    MIHistoryEntry *restored4001 = nil;
+    for (MIHistoryEntry *he in histAfter1) {
+        if (he.itemPID == 4001) restored4001 = he;
+    }
+    TEST_ASSERT(restored4001 != nil, "4001 saved in history plist");
+    TEST_ASSERT([restored4001.title isEqualToString:@"Valid Track One"], "restored title");
+    TEST_ASSERT([restored4001.artist isEqualToString:@"Existing Artist"], "restored artist");
+    TEST_ASSERT([restored4001.album isEqualToString:@"Existing Album"], "restored album");
+    TEST_ASSERT([restored4001.storedLocation isEqualToString:@"Music/Downloads/ABCDEFGH.mp3"], "restored storedLocation");
+    TEST_ASSERT([restored4001.filePath isEqualToString:phys4001], "restored filePath");
+    TEST_ASSERT(restored4001.importedAtEpoch == 1779279588LL, "restored importedAtEpoch matches DB date_added");
+
+    // Re-running diagnostics now shows 4001 as alreadyInHistory=YES, preventing duplicate restore!
+    MIDiagnosticsReport *rep2 = [MIDiagnostics inspectHistoryEntries:histAfter1
+                                                         databasePath:dbPath
+                                                          tempCopyDir:nil
+                                                preflightErrorMessage:nil
+                                                           appVersion:@"1.0.1"
+                                                          signingInfo:devSign];
+    MIDetectedCandidateItem *c4001After = nil;
+    for (MIDetectedCandidateItem *c in rep2.detectedCandidates) {
+        if (c.itemPID == 4001) c4001After = c;
+    }
+    TEST_ASSERT(c4001After != nil && c4001After.alreadyInHistory, "4001 now marked alreadyInHistory=YES");
+
+    // Duplicate restore attempt even with stale candidate object where alreadyInHistory=NO MUST NOT duplicate!
+    c4001.alreadyInHistory = NO;
+    NSUInteger addedDup = 99;
+    TEST_ASSERT([MIDiagnostics restoreCandidates:@[ c4001 ] intoHistoryPath:histPlist outAddedCount:&addedDup error:&err], "duplicate restore call safe");
+    TEST_ASSERT(addedDup == 0, "0 duplicates added");
+    TEST_ASSERT([MIHistoryManager loadEntriesFromPath:histPlist].count == 2, "history count still 2");
+
+    // Verify restoring 4002 (no physical file -> empty/nil filePath)
+    NSUInteger added2 = 0;
+    TEST_ASSERT([MIDiagnostics restoreCandidates:@[ c4002 ] intoHistoryPath:histPlist outAddedCount:&added2 error:&err], "restore 4002 ok");
+    TEST_ASSERT(added2 == 1, "4002 added");
+    MIHistoryEntry *restored4002 = nil;
+    for (MIHistoryEntry *he in [MIHistoryManager loadEntriesFromPath:histPlist]) {
+        if (he.itemPID == 4002) restored4002 = he;
+    }
+    TEST_ASSERT(restored4002 != nil && restored4002.filePath.length == 0, "4002 unresolvable filePath stored safely as empty");
+
+    // Verify DB bytes, size, and mtime remain 100% untouched after all detection + restore operations
+    struct stat stAfter;
+    TEST_ASSERT(stat(dbPath.fileSystemRepresentation, &stAfter) == 0, "stat after ok");
+    NSData *dbBytesAfter = [NSData dataWithContentsOfFile:dbPath options:0 error:nil];
+    TEST_ASSERT(stAfter.st_size == stBefore.st_size && stAfter.st_mtime == stBefore.st_mtime,
+                "DB size and mtime unchanged after detection + plist restore");
+    TEST_ASSERT(dbBytesAfter.length == dbBytesBefore.length &&
+                memcmp(dbBytesAfter.bytes, dbBytesBefore.bytes, dbBytesBefore.length) == 0,
+                "DB bytes byte-for-byte identical after detection + plist restore");
+
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+    TEST_PASS("test_candidate_detection_and_history_restore");
+}
+
+static void WriteU32LE(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+// Builds a minimal valid binary bookmark blob matching CoreFoundation bookmark framing
+// so HDBMRead32 / HDBMRecordFor / HDRebuildBookmarkWithKey can parse, strip, and insert keys.
+static NSData *BuildSyntheticBookmark(NSArray<NSNumber *> *keys, NSArray<NSData *> *payloads) {
+    const uint32_t hdr = 48;
+    uint32_t count = (uint32_t)keys.count;
+    size_t bodyCap = 64 + count * 32;
+    for (NSData *d in payloads) bodyCap += d.length + 16;
+
+    uint8_t *buf = (uint8_t *)calloc(1, hdr + bodyCap);
+    WriteU32LE(buf + 12, hdr);
+
+    size_t pos = 4; // reserve 4 bytes at body+0 for first TOC offset
+    uint32_t *recOffs = (uint32_t *)calloc(count ? count : 1, sizeof(uint32_t));
+    for (uint32_t i = 0; i < count; i++) {
+        while (pos % 4) pos++;
+        recOffs[i] = (uint32_t)pos;
+        NSData *p = [payloads objectAtIndex:i];
+        WriteU32LE(buf + hdr + pos, (uint32_t)p.length);
+        WriteU32LE(buf + hdr + pos + 4, 0x0101u);
+        if (p.length > 0) memcpy(buf + hdr + pos + 8, p.bytes, p.length);
+        pos += 8 + p.length;
+        while (pos % 4) pos++;
+    }
+    while (pos % 4) pos++;
+    uint32_t tocOff = (uint32_t)pos;
+    WriteU32LE(buf + hdr, tocOff);
+
+    uint32_t tocSize = 20 + count * 12 - 8;
+    WriteU32LE(buf + hdr + tocOff + 0, tocSize);
+    WriteU32LE(buf + hdr + tocOff + 4, 0xfffffffeu);
+    WriteU32LE(buf + hdr + tocOff + 8, 1u);
+    WriteU32LE(buf + hdr + tocOff + 12, 0u);
+    WriteU32LE(buf + hdr + tocOff + 16, count);
+    pos = tocOff + 20;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t k = (uint32_t)[[keys objectAtIndex:i] unsignedLongLongValue];
+        WriteU32LE(buf + hdr + pos + 0, k);
+        WriteU32LE(buf + hdr + pos + 4, recOffs[i]);
+        WriteU32LE(buf + hdr + pos + 8, 0u);
+        pos += 12;
+    }
+
+    uint32_t totalLen = hdr + (uint32_t)pos;
+    WriteU32LE(buf + 4, totalLen);
+    NSData *out = [NSData dataWithBytes:buf length:totalLen];
+    free(recOffs);
+    free(buf);
+    return out;
+}
+
+static void test_carrier_selection_fallback_and_bookmark_rebuild(void) {
+    NSString *tmp = MakeTempDir(@"mi-v101-carrier");
+    NSString *docs1 = [tmp stringByAppendingPathComponent:@"DocsCloud"];
+    NSString *docs2 = [tmp stringByAppendingPathComponent:@"DocsLocalSynth"];
+    NSString *docs3 = [tmp stringByAppendingPathComponent:@"DocsLocalFP"];
+
+    NSData *cloudBM = BuildSyntheticBookmark(
+        @[ [NSNumber numberWithUnsignedLongLong:0x2070], [NSNumber numberWithUnsignedLongLong:0x1004] ],
+        @[ [NSData dataWithBytes:"fp:/CLOUD_BLOB_XYZ/com.apple.CloudDocs/UUID-CLOUD-123/root" length:59],
+           [NSData dataWithBytes:"cloud" length:5] ]);
+
+    // Case 1: CloudDocs succeeds -> uses CloudDocs untouched, does NOT create .carrier
+    NSMutableArray<NSString *> *logs1 = [NSMutableArray array];
+    __block BOOL localBookmarked1 = NO;
+    HDCarrierResult *fail1 = nil;
+    HDCarrierResult *res1 = [HDCarrierResolver resolveCarrierWithCloudDocsGrantBlock:^NSDictionary *(NSString *path) {
+        (void)path;
+        return @{ @"ok": [NSNumber numberWithBool:YES] };
+    } bookmarkBlock:^NSData *(NSString *path, NSString **outErr) {
+        (void)outErr;
+        if ([path rangeOfString:@"com~apple~CloudDocs"].location != NSNotFound) return cloudBM;
+        localBookmarked1 = YES;
+        return nil;
+    } documentsDirectory:docs1 logBlock:^(NSString *line) {
+        [logs1 addObject:line];
+    } outLastFailure:&fail1];
+
+    TEST_ASSERT(res1 != nil && fail1 == nil, "CloudDocs primary succeeds");
+    TEST_ASSERT([res1.source isEqualToString:@"iCloud Drive"], "source is iCloud Drive");
+    TEST_ASSERT([res1.blob isEqualToString:@"CLOUD_BLOB_XYZ"], "cloud blob extracted");
+    TEST_ASSERT([res1.domain isEqualToString:@"UUID-CLOUD-123"], "cloud domain extracted");
+    TEST_ASSERT(res1.bookmarkData.length == cloudBM.length &&
+                memcmp(res1.bookmarkData.bytes, cloudBM.bytes, cloudBM.length) == 0,
+                "CloudDocs bookmark preserved byte-for-byte");
+    TEST_ASSERT(!localBookmarked1 &&
+                ![[NSFileManager defaultManager] fileExistsAtPath:[docs1 stringByAppendingPathComponent:@".carrier"]],
+                ".carrier NOT created when CloudDocs succeeds");
+    TEST_ASSERT(logs1.count == 1 && [[logs1 objectAtIndex:0] rangeOfString:@"iCloud Drive"].location != NSNotFound,
+                "logs iCloud Drive carrier choice");
+
+    // Case 2: CloudDocs fails -> creates Documents/.carrier, strips pin keys, uses synthetic blob + empty domain
+    NSArray *pinKeys = @[
+        [NSNumber numberWithUnsignedLongLong:0xf080],
+        [NSNumber numberWithUnsignedLongLong:0xc001],
+        [NSNumber numberWithUnsignedLongLong:0xc011],
+        [NSNumber numberWithUnsignedLongLong:0xc012],
+        [NSNumber numberWithUnsignedLongLong:0x1004]
+    ];
+    NSArray *pinPayloads = @[
+        [NSData dataWithBytes:"sandbox-ext" length:11],
+        [NSData dataWithBytes:"opt-1" length:5],
+        [NSData dataWithBytes:"opt-2" length:5],
+        [NSData dataWithBytes:"opt-3" length:5],
+        [NSData dataWithBytes:"kept-meta" length:9]
+    ];
+    NSData *rawLocalBM = BuildSyntheticBookmark(pinKeys, pinPayloads);
+    NSMutableArray<NSString *> *logs2 = [NSMutableArray array];
+    __block NSString *seenCarrierPath = nil;
+    HDCarrierResult *fail2 = nil;
+    HDCarrierResult *res2 = [HDCarrierResolver resolveCarrierWithCloudDocsGrantBlock:^NSDictionary *(NSString *path) {
+        (void)path;
+        return @{ @"ok": [NSNumber numberWithBool:NO], @"errorDomain": @"NSCocoaErrorDomain", @"errorCode": [NSNumber numberWithInteger:257], @"error": @"no icloud" };
+    } bookmarkBlock:^NSData *(NSString *path, NSString **outErr) {
+        if ([path rangeOfString:@"com~apple~CloudDocs"].location != NSNotFound) {
+            if (outErr) *outErr = @"NSCocoaErrorDomain 260";
+            return nil;
+        }
+        seenCarrierPath = path;
+        return rawLocalBM;
+    } documentsDirectory:docs2 logBlock:^(NSString *line) {
+        [logs2 addObject:line];
+    } outLastFailure:&fail2];
+
+    NSString *expectedCarrierFile = [docs2 stringByAppendingPathComponent:@".carrier"];
+    TEST_ASSERT(res2 != nil && fail2 == nil, ".carrier fallback succeeds when CloudDocs fails");
+    TEST_ASSERT([seenCarrierPath isEqualToString:expectedCarrierFile], "bookmarked exact Docs/.carrier path");
+    TEST_ASSERT([[NSFileManager defaultManager] fileExistsAtPath:expectedCarrierFile], ".carrier file created on disk");
+    TEST_ASSERT([res2.source isEqualToString:@"own Documents/.carrier (synthetic id)"], "source marks synthetic fallback");
+    TEST_ASSERT([res2.blob isEqualToString:@"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="] && res2.blob.length == 44,
+                "32-zero-byte base64 synthetic blob used");
+    TEST_ASSERT([res2.domain isEqualToString:@""], "empty domain for local carrier");
+    TEST_ASSERT(HDBMRecordFor(res2.bookmarkData, 0xf080, NULL) == nil &&
+                HDBMRecordFor(res2.bookmarkData, 0xc001, NULL) == nil &&
+                HDBMRecordFor(res2.bookmarkData, 0xc011, NULL) == nil &&
+                HDBMRecordFor(res2.bookmarkData, 0xc012, NULL) == nil,
+                "all local pin/extension keys stripped");
+    NSData *kept = HDBMRecordFor(res2.bookmarkData, 0x1004, NULL);
+    TEST_ASSERT(kept.length == 9 && memcmp(kept.bytes, "kept-meta", 9) == 0, "unrelated bookmark records preserved");
+
+    // Verify forged 0x2070 injection onto stripped .carrier works (matching TraversalResolve)
+    NSString *forgedFP = [NSString stringWithFormat:@"fp:/%@/com.apple.mobileslideshow.PhotosFileProvider//../../../../../Media", res2.blob];
+    NSData *forgedRec = [NSData dataWithBytes:forgedFP.UTF8String length:strlen(forgedFP.UTF8String)];
+    NSData *forgedBM = HDRebuildBookmarkWithKey(res2.bookmarkData, 0x2070, forgedRec, 0x0101, NO, NULL);
+    NSData *readBack = HDBMRecordFor(forgedBM, 0x2070, NULL);
+    TEST_ASSERT(readBack != nil && readBack.length == forgedRec.length &&
+                memcmp(readBack.bytes, forgedRec.bytes, forgedRec.length) == 0,
+                "injecting fp: 0x2070 onto stripped .carrier bookmark round-trips");
+    TEST_ASSERT(logs2.count == 1 && [[logs2 objectAtIndex:0] rangeOfString:@"using local fallback"].location != NSNotFound,
+                "logs local fallback carrier choice");
+
+    // Case 3: CloudDocs has malformed fp id -> fallback reuses existing fp id on local .carrier if present
+    NSData *malformedCloud = BuildSyntheticBookmark(@[ [NSNumber numberWithUnsignedLongLong:0x2070] ],
+                                                    @[ [NSData dataWithBytes:"bad-fpid" length:8] ]);
+    NSData *localWithFP = BuildSyntheticBookmark(
+        @[ [NSNumber numberWithUnsignedLongLong:0xf080], [NSNumber numberWithUnsignedLongLong:0x2070] ],
+        @[ [NSData dataWithBytes:"ext" length:3],
+           [NSData dataWithBytes:"fp:/LOCAL_BLOB_999/com.apple.Local/DOM-LOC/doc" length:44] ]);
+    HDCarrierResult *res3 = [HDCarrierResolver resolveCarrierWithCloudDocsGrantBlock:^NSDictionary *(NSString *path) {
+        (void)path;
+        return @{ @"ok": [NSNumber numberWithBool:YES] };
+    } bookmarkBlock:^NSData *(NSString *path, NSString **outErr) {
+        (void)outErr;
+        if ([path rangeOfString:@"com~apple~CloudDocs"].location != NSNotFound) return malformedCloud;
+        return localWithFP;
+    } documentsDirectory:docs3 logBlock:nil outLastFailure:nil];
+    TEST_ASSERT(res3 != nil && [res3.blob isEqualToString:@"LOCAL_BLOB_999"] && [res3.domain isEqualToString:@"DOM-LOC"],
+                "fallback reuses fp: components when present on .carrier");
+    TEST_ASSERT([res3.source isEqualToString:@"own Documents/.carrier (fp id)"], "source reflects fp id reuse");
+    TEST_ASSERT(HDBMRecordFor(res3.bookmarkData, 0xf080, NULL) == nil, "0xf080 stripped even when fp id present");
+
+    // Case 4: Both CloudDocs and .carrier fail -> returns nil and populates diagnostic failure cleanly
+    HDCarrierResult *fail4 = nil;
+    NSString *docs4 = [tmp stringByAppendingPathComponent:@"DocsFailBoth"];
+    HDCarrierResult *res4 = [HDCarrierResolver resolveCarrierWithCloudDocsGrantBlock:^NSDictionary *(NSString *path) {
+        (void)path;
+        return @{ @"ok": [NSNumber numberWithBool:NO], @"errorDomain": @"HDTestDom", @"errorCode": [NSNumber numberWithInteger:42], @"error": @"cloud fail" };
+    } bookmarkBlock:^NSData *(NSString *path, NSString **outErr) {
+        (void)path;
+        if (outErr) *outErr = @"bm error";
+        return nil;
+    } documentsDirectory:docs4 logBlock:nil outLastFailure:&fail4];
+    TEST_ASSERT(res4 == nil && fail4 != nil && [fail4.errorDomain isEqualToString:@"HDTestDom"] && fail4.errorCode == 42,
+                "both failing populates structured error without crash");
+    TEST_ASSERT([fail4.errorMessage rangeOfString:@"local=(bm error)"].location != NSNotFound, "combined error includes local failure");
+
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+    TEST_PASS("test_carrier_selection_fallback_and_bookmark_rebuild");
+}
+
 int main(void) {
     @autoreleasepool {
-        printf("Running MusicImporter 1.0.0 Device-DDL + Sync-Trigger + Artwork + History + Signing Host Tests...\n");
+        printf("Running MusicImporter 1.0.1 Device-DDL + Sync-Trigger + Artwork + History + Signing + Diagnostics Host Tests...\n");
         test_device_ddl_counts_and_triggers_indexes_props();
         test_movpkg_dir_trigger_upsert_mp3_codec_and_pid_range();
         test_m4a_and_aac_import_extension_location_and_codec();
@@ -1479,6 +2076,9 @@ int main(void) {
         test_artwork_registration_and_savepoint_isolation();
         test_history_persistence_and_delete();
         test_signing_profile_parsing_and_classification();
+        test_readonly_diagnostics_and_db_unchanged();
+        test_candidate_detection_and_history_restore();
+        test_carrier_selection_fallback_and_bookmark_rebuild();
         printf("Summary: %d passed, %d failed\n", gPassCount, gFailCount);
         return (gFailCount == 0) ? 0 : 1;
     }

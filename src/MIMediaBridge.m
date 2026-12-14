@@ -57,7 +57,7 @@ static NSError *MIBridgeError(NSInteger code, NSString *msg) {
 
 + (void)logIdentityAndAttributionWithLogger:(MILogger *)logger {
     [logger log:@"========================================"];
-    [logger log:@"MusicImporter 1.0.0 (com.katuneko.musicimporter) by Katuneko"];
+    [logger log:@"MusicImporter 1.0.1 (com.katuneko.musicimporter) by Katuneko"];
     [logger log:@"Attribution: hotd0g by lostfnm / Simon Münch (GPL-3.0)"];
     NSDictionary *ident = hd_identity();
     [logger log:@"Device: machine=%@ os=%@ build=%@ bundle=%@ uid=%@ pid=%@",
@@ -794,6 +794,67 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
     if (outIntegrity) *outIntegrity = ic;
     [logger log:@"=== バックアップ復元完了 (%@) ===", latest.timestamp];
     return YES;
+}
+
++ (MIDiagnosticsReport *)runReadOnlyDiagnosticsWithSigningInfo:(nullable MISigningInfo *)signingInfo {
+    NSString *appVersion = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.1";
+    NSArray<MIHistoryEntry *> *history = [MIHistoryManager loadEntriesFromPath:[MIHistoryManager defaultHistoryFilePath]];
+    MISigningInfo *resolvedSigning = signingInfo ?: [MISigningDetector detectCurrentAppSigningWithLogger:nil];
+
+    NSError *grantErr = nil;
+    if (![self grantPathViaHotd0g:kMIMediaRootPath logger:nil outGrant:nil error:&grantErr]) {
+        NSString *msg = @"ミュージックライブラリへのアクセス権を取得できませんでした。設定で Siri がオンになっているかご確認ください。";
+        return [MIDiagnostics inspectHistoryEntries:history
+                                     databasePath:nil
+                                      tempCopyDir:nil
+                            preflightErrorMessage:msg
+                                       appVersion:appVersion
+                                      signingInfo:resolvedSigning];
+    }
+
+    NSError *locErr = nil;
+    NSString *dbPath = [self locateMediaLibraryDBWithLogger:nil requireWrite:NO outStatus:nil error:&locErr];
+    if (!dbPath.length) {
+        // Fallback read-only grant attempt for iTunes directory / MediaLibrary.sqlitedb if it exists
+        NSDictionary *st = hd_status(kMIExpectedDBPath);
+        if ([st[@"exists"] boolValue] && ![st[@"readable"] boolValue]) {
+            [self grantPathViaHotd0g:[kMIExpectedDBPath stringByDeletingLastPathComponent] logger:nil outGrant:nil error:nil];
+            [self grantPathViaHotd0g:kMIExpectedDBPath logger:nil outGrant:nil error:nil];
+            st = hd_status(kMIExpectedDBPath);
+            if ([st[@"readable"] boolValue]) {
+                dbPath = kMIExpectedDBPath;
+            }
+        }
+    }
+
+    if (!dbPath.length) {
+        NSString *msg = locErr.localizedDescription.length
+            ? locErr.localizedDescription
+            : @"ミュージックライブラリ (MediaLibrary.sqlitedb) に到達できませんでした。";
+        return [MIDiagnostics inspectHistoryEntries:history
+                                     databasePath:nil
+                                      tempCopyDir:nil
+                            preflightErrorMessage:msg
+                                       appVersion:appVersion
+                                      signingInfo:resolvedSigning];
+    }
+
+    NSString *roTempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"mi-ro-diag"];
+    return [MIDiagnostics inspectHistoryEntries:history
+                                 databasePath:dbPath
+                                  tempCopyDir:roTempDir
+                        preflightErrorMessage:nil
+                                   appVersion:appVersion
+                                  signingInfo:resolvedSigning];
+}
+
++ (BOOL)restoreDiagnosticCandidates:(NSArray<MIDetectedCandidateItem *> *)candidates
+                      outAddedCount:(NSUInteger *)outAddedCount
+                              error:(NSError **)error {
+    return [MIDiagnostics restoreCandidates:candidates
+                            intoHistoryPath:[MIHistoryManager defaultHistoryFilePath]
+                              outAddedCount:outAddedCount
+                                      error:error];
 }
 
 @end

@@ -31,7 +31,12 @@
 // 5. Added hd_reset_connection, hd_connect_privileged (NSXPCConnectionPrivileged=4096),
 //    hd_probe_carrier_privileged, and errorDomain/errorCode propagation for 0.1.2 diagnostics.
 
+// Modified by Katuneko on 2026-12-14 for MusicImporter 1.0.1:
+// 6. Added Documents/.carrier fallback in FPCarrier (when iCloud Drive / CloudDocs is off/unavailable),
+//    via shared Hotd0gCarrier resolver adapted from ForceDuoApp (GPL-3.0).
+
 #import "Hotd0gShim.h"
+#import "Hotd0gCarrier.h"
 #import <FileProvider/FileProvider.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -88,6 +93,7 @@ static NSUInteger gConnOptions = 0;
 static NSData *gCarrierBM = nil;
 static NSString *gCarrierBlob = nil;
 static NSString *gCarrierDom = nil;
+static NSString *gCarrierSource = @"none";
 static NSString *gLastCarrierError = nil;
 static NSString *gLastCarrierErrorDomain = nil;
 static NSInteger gLastCarrierErrorCode = 0;
@@ -1044,213 +1050,20 @@ static NSData *BookmarkFor(NSString *path, NSString **outErr) {
     return bm;
 }
 
-#pragma mark - bookmark blob structure
+#pragma mark - bookmark blob structure (shared via Hotd0gCarrier)
 
-static uint32_t BMRead32(NSData *d, NSUInteger off, BOOL *ok) {
-    if (off + 4 > d.length) { *ok = NO; return 0; }
-    uint32_t v = 0;
-    [d getBytes:&v range:NSMakeRange(off, 4)];
-    return OSSwapLittleToHostInt32(v);
+static inline uint32_t BMRead32(NSData *d, NSUInteger off, BOOL *ok) {
+    return HDBMRead32(d, off, ok);
 }
 
-#pragma mark - bookmark record lookup
-
-/// Record offset for a TOC key, or UINT32_MAX. Walks the whole TOC chain.
-static uint32_t BMKeyOffset(NSData *bm, NSUInteger hdr, uint32_t key) {
-    BOOL ok = YES;
-    uint32_t tocOff = BMRead32(bm, hdr, &ok);
-    int guard = 0;
-    while (tocOff && ok && guard++ < 8) {
-        NSUInteger t = hdr + tocOff;
-        uint32_t next  = BMRead32(bm, t + 12, &ok);
-        uint32_t count = BMRead32(bm, t + 16, &ok);
-        if (!ok || count > 256) break;
-        for (uint32_t i = 0; i < count; i++) {
-            NSUInteger e = t + 20 + i * 12;
-            uint32_t k = BMRead32(bm, e, &ok);
-            uint32_t o = BMRead32(bm, e + 4, &ok);
-            if (!ok) break;
-            if (k == key) return o;
-        }
-        tocOff = next;
-    }
-    return UINT32_MAX;
+static inline NSData *BMRecordFor(NSData *bm, uint32_t key, uint32_t *outType) {
+    return HDBMRecordFor(bm, key, outType);
 }
 
-#pragma mark - bookmark serializer
-
-/// Re-serializes a bookmark, preserving its header and TOC chain. Array records (0x0601)
-/// hold child offsets, so children are emitted first and the offsets rewritten.
-static uint32_t BMEmit(NSData *src, NSUInteger hdr, uint32_t oldOff,
-                       NSMutableData *body, NSMutableDictionary *memo,
-                       uint32_t leafOldOff, NSData *leafReplacement,
-                       uint32_t leafType, BOOL *bad);
-
-/// Appends one record and returns its new offset (relative to hdr).
-static uint32_t BMAppend(NSMutableData *body, uint32_t type, const void *data, uint32_t len) {
-    while (body.length % 4) { uint8_t z = 0; [body appendBytes:&z length:1]; }
-    uint32_t off = (uint32_t)body.length;
-    uint32_t l = OSSwapHostToLittleInt32(len), t = OSSwapHostToLittleInt32(type);
-    [body appendBytes:&l length:4];
-    [body appendBytes:&t length:4];
-    if (len) [body appendBytes:data length:len];
-    while (body.length % 4) { uint8_t z = 0; [body appendBytes:&z length:1]; }
-    return off;
+static inline NSData *RebuildWithKey(NSData *src, uint32_t key, NSData *newRec,
+                                     uint32_t newType, BOOL drop, NSString **err) {
+    return HDRebuildBookmarkWithKey(src, key, newRec, newType, drop, err);
 }
-
-static uint32_t BMEmit(NSData *src, NSUInteger hdr, uint32_t oldOff,
-                       NSMutableData *body, NSMutableDictionary *memo,
-                       uint32_t leafOldOff, NSData *leafReplacement,
-                       uint32_t leafType, BOOL *bad) {
-    if (*bad) return 0;
-    // The leaf is emitted fresh, at its new length, and must not be memoised
-    // against the old offset in case the same string record is shared.
-    if (oldOff == leafOldOff && leafReplacement) {
-        return BMAppend(body, leafType, leafReplacement.bytes, (uint32_t)leafReplacement.length);
-    }
-    NSNumber *seen = memo[@(oldOff)];
-    if (seen) return seen.unsignedIntValue;
-
-    BOOL ok = YES;
-    NSUInteger base = hdr + oldOff;
-    uint32_t len  = BMRead32(src, base, &ok);
-    uint32_t type = BMRead32(src, base + 4, &ok);
-    if (!ok || base + 8 + len > src.length) { *bad = YES; return 0; }
-
-    uint32_t newOff;
-    if (type == 0x0601) {
-        NSMutableArray *children = [NSMutableArray array];
-        for (uint32_t i = 0; i + 4 <= len; i += 4) {
-            uint32_t c = BMRead32(src, base + 8 + i, &ok);
-            if (!ok) { *bad = YES; return 0; }
-            [children addObject:@(BMEmit(src, hdr, c, body, memo, leafOldOff, leafReplacement,
-                                        leafType, bad))];
-            if (*bad) return 0;
-        }
-        NSMutableData *offs = [NSMutableData data];
-        for (NSNumber *n in children) {
-            uint32_t v = OSSwapHostToLittleInt32(n.unsignedIntValue);
-            [offs appendBytes:&v length:4];
-        }
-        newOff = BMAppend(body, 0x0601, offs.bytes, (uint32_t)offs.length);
-    } else {
-        newOff = BMAppend(body, type, (const uint8_t *)src.bytes + base + 8, len);
-    }
-    memo[@(oldOff)] = @(newOff);
-    return newOff;
-}
-
-#pragma mark - the FileProvider item identifier (bookmark key 0x2070)
-
-/// Raw bytes of the record a TOC key points at, with its type. Nil when the key is absent.
-static NSData *BMRecordFor(NSData *bm, uint32_t key, uint32_t *outType) {
-    BOOL ok = YES;
-    uint32_t hdr = BMRead32(bm, 12, &ok);
-    if (!ok) return nil;
-    uint32_t off = BMKeyOffset(bm, hdr, key);
-    if (off == UINT32_MAX) return nil;
-    NSUInteger base = hdr + off;
-    uint32_t len  = BMRead32(bm, base, &ok);
-    uint32_t type = BMRead32(bm, base + 4, &ok);
-    if (!ok || base + 8 + len > bm.length) return nil;
-    if (outType) *outType = type;
-    return [bm subdataWithRange:NSMakeRange(base + 8, len)];
-}
-
-/// Full rebuild replacing ONE TOC key's record wholesale (any length/type), or dropping it.
-
-static NSData *RebuildWithKey(NSData *src, uint32_t key, NSData *newRec,
-                              uint32_t newType, BOOL drop, NSString **err) {
-    BOOL ok = YES;
-    uint32_t hdr = BMRead32(src, 12, &ok);
-    if (!ok || hdr < 16 || hdr > src.length) { if (err) *err = @"bad header"; return nil; }
-    uint32_t targetOff = BMKeyOffset(src, hdr, key);
-    if (targetOff == UINT32_MAX && drop) {
-        if (err) *err = [NSString stringWithFormat:@"key 0x%04x absent", key];
-        return nil;
-    }
-
-    NSMutableArray *tocIDs = [NSMutableArray array], *tocEntries = [NSMutableArray array];
-    uint32_t tocOff = BMRead32(src, hdr, &ok);
-    int guard = 0;
-    while (tocOff && ok && guard++ < 8) {
-        NSUInteger t = hdr + tocOff;
-        uint32_t tid = BMRead32(src, t + 8, &ok), next = BMRead32(src, t + 12, &ok);
-        uint32_t count = BMRead32(src, t + 16, &ok);
-        if (!ok || count > 256) { if (err) *err = @"bad TOC"; return nil; }
-        NSMutableArray *ents = [NSMutableArray array];
-        for (uint32_t i = 0; i < count; i++) {
-            NSUInteger e = t + 20 + i * 12;
-            uint32_t k = BMRead32(src, e, &ok), o = BMRead32(src, e + 4, &ok);
-            if (!ok) { if (err) *err = @"bad TOC entry"; return nil; }
-            if (drop && k == key) continue;
-            [ents addObject:@[@(k), @(o)]];
-        }
-        [tocIDs addObject:@(tid)];
-        [tocEntries addObject:ents];
-        tocOff = next;
-    }
-    if (!tocIDs.count) { if (err) *err = @"no TOC"; return nil; }
-    if (targetOff == UINT32_MAX && newRec) {
-        NSMutableArray *primary = tocEntries[0];
-        if (primary.count >= 256) { if (err) *err = @"primary TOC full"; return nil; }
-        [primary addObject:@[@(key), @(UINT32_MAX)]];
-    }
-
-    NSMutableData *body = [NSMutableData data];
-    uint32_t zero = 0;
-    [body appendBytes:&zero length:4];
-    NSMutableDictionary *memo = [NSMutableDictionary dictionary];
-    BOOL bad = NO;
-    NSMutableArray *newEntries = [NSMutableArray array];
-    for (NSArray *ents in tocEntries) {
-        NSMutableArray *ne = [NSMutableArray array];
-        for (NSArray *kv in ents) {
-            uint32_t k = [kv[0] unsignedIntValue], o = [kv[1] unsignedIntValue];
-            uint32_t n = BMEmit(src, hdr, o, body, memo,
-                                newRec ? targetOff : UINT32_MAX, newRec, newType, &bad);
-            if (bad) { if (err) *err = @"record walk failed"; return nil; }
-            [ne addObject:@[@(k), @(n)]];
-        }
-        [newEntries addObject:ne];
-    }
-
-    NSMutableArray *tocOffsets = [NSMutableArray array];
-    for (NSUInteger i = 0; i < newEntries.count; i++) {
-        while (body.length % 4) { uint8_t z = 0; [body appendBytes:&z length:1]; }
-        [tocOffsets addObject:@(body.length)];
-        NSArray *ne = newEntries[i];
-        uint32_t count = (uint32_t)ne.count, size = 20 + count * 12 - 8;
-        uint32_t magic = 0xfffffffe, tid = [tocIDs[i] unsignedIntValue], next = 0, v;
-        v = OSSwapHostToLittleInt32(size);  [body appendBytes:&v length:4];
-        v = OSSwapHostToLittleInt32(magic); [body appendBytes:&v length:4];
-        v = OSSwapHostToLittleInt32(tid);   [body appendBytes:&v length:4];
-        v = OSSwapHostToLittleInt32(next);  [body appendBytes:&v length:4];
-        v = OSSwapHostToLittleInt32(count); [body appendBytes:&v length:4];
-        for (NSArray *kv in ne) {
-            v = OSSwapHostToLittleInt32([kv[0] unsignedIntValue]); [body appendBytes:&v length:4];
-            v = OSSwapHostToLittleInt32([kv[1] unsignedIntValue]); [body appendBytes:&v length:4];
-            v = 0; [body appendBytes:&v length:4];
-        }
-    }
-    for (NSUInteger i = 0; i + 1 < tocOffsets.count; i++) {
-        uint32_t nextOff = OSSwapHostToLittleInt32([tocOffsets[i + 1] unsignedIntValue]);
-        [body replaceBytesInRange:NSMakeRange([tocOffsets[i] unsignedIntValue] + 12, 4)
-                        withBytes:&nextOff length:4];
-    }
-    uint32_t firstTOC = OSSwapHostToLittleInt32([tocOffsets[0] unsignedIntValue]);
-    [body replaceBytesInRange:NSMakeRange(0, 4) withBytes:&firstTOC length:4];
-
-    NSMutableData *outBM = [NSMutableData dataWithBytes:src.bytes length:hdr];
-    [outBM appendData:body];
-    uint32_t total = OSSwapHostToLittleInt32((uint32_t)outBM.length);
-    [outBM replaceBytesInRange:NSMakeRange(4, 4) withBytes:&total length:4];
-    return outBM;
-}
-
-/// Resolve and report which URL came back - the whole point of the swap tests is WHICH
-/// path the daemon hands back, not merely whether it succeeded.
-
 
 /// Swap one `fp:` identifier's item component, keeping everything else - including the
 /// 32-byte base64 prefix - byte for byte.
@@ -1390,6 +1203,7 @@ void hd_reset_connection(void) {
     gCarrierBM = nil;
     gCarrierBlob = nil;
     gCarrierDom = nil;
+    gCarrierSource = @"none";
     gLastCarrierError = nil;
     gLastCarrierErrorDomain = nil;
     gLastCarrierErrorCode = 0;
@@ -1399,6 +1213,8 @@ void hd_reset_connection(void) {
 
 /// A carrier bookmark plus the two identifier components we must reuse verbatim: the
 /// prefix (ignored by the daemon but structurally required) and a REAL domain UUID.
+/// Tries CloudDocs first (identical to original hotd0g); falls back to own Documents/.carrier
+/// when iCloud Drive / CloudDocs is unavailable.
 static BOOL FPCarrier(NSData **outBM, NSString **outBlob, NSString **outDomain) {
     NSLock *lock = CarrierLock();
     [lock lock];
@@ -1406,30 +1222,26 @@ static BOOL FPCarrier(NSData **outBM, NSString **outBlob, NSString **outDomain) 
         gLastCarrierError = nil;
         gLastCarrierErrorDomain = nil;
         gLastCarrierErrorCode = 0;
-        NSDictionary *grantRes = hd_grant(@"/private/var/mobile/Library/Mobile Documents");
-        NSString *e = nil;
-        NSData *b = BookmarkFor(@"/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs", &e);
-        if (!b.length) {
-            gLastCarrierErrorDomain = grantRes[@"errorDomain"] ?: @"";
-            gLastCarrierErrorCode = [grantRes[@"errorCode"] integerValue];
-            gLastCarrierError = [NSString stringWithFormat:@"bookmark=%@ grantOk=%@ grantErr=%@ attempts=%@",
-                                 e ?: @"?", grantRes[@"ok"] ?: @NO, grantRes[@"error"] ?: @"none",
-                                 grantRes[@"attempts"] ?: @"-"];
-            L(@"FPCarrier failed: %@", gLastCarrierError);
-        }
-        NSData *rec = BMRecordFor(b, 0x2070, NULL);
-        NSString *fpid = rec ? [[NSString alloc] initWithData:rec encoding:NSUTF8StringEncoding] : nil;
-        NSArray *p = [fpid componentsSeparatedByString:@"/"];
-        if (p.count >= 4) {
-            gCarrierBM = b; gCarrierBlob = p[1]; gCarrierDom = p[3];
-            gLastCarrierError = nil;
-            gLastCarrierErrorDomain = nil;
-            gLastCarrierErrorCode = 0;
-        } else if (!gLastCarrierError) {
-            gLastCarrierErrorDomain = grantRes[@"errorDomain"] ?: @"";
-            gLastCarrierErrorCode = [grantRes[@"errorCode"] integerValue];
-            gLastCarrierError = [NSString stringWithFormat:@"carrier fpid malformed (grantOk=%@ err=%@)",
-                                 grantRes[@"ok"] ?: @NO, grantRes[@"error"] ?: @"none"];
+        gCarrierSource = @"none";
+
+        HDCarrierResult *failRes = nil;
+        HDCarrierResult *res = [HDCarrierResolver resolveCarrierWithCloudDocsGrantBlock:^NSDictionary *(NSString *path) {
+            return hd_grant(path);
+        } bookmarkBlock:^NSData *(NSString *path, NSString **outErr) {
+            return BookmarkFor(path, outErr);
+        } documentsDirectory:nil logBlock:^(NSString *line) {
+            L(@"%@", line);
+        } outLastFailure:&failRes];
+
+        if (res && res.bookmarkData.length > 0) {
+            gCarrierBM = res.bookmarkData;
+            gCarrierBlob = res.blob;
+            gCarrierDom = res.domain;
+            gCarrierSource = res.source ?: @"unknown";
+        } else if (failRes) {
+            gLastCarrierError = failRes.errorMessage;
+            gLastCarrierErrorDomain = failRes.errorDomain ?: @"";
+            gLastCarrierErrorCode = failRes.errorCode;
         }
     }
     BOOL have = (gCarrierBM != nil);
@@ -1849,7 +1661,14 @@ NSDictionary *hd_photos_grant(NSString *path) {
         return @{ @"ok": @NO, @"error": @"path must be under /private/var/mobile/Media or /private/var/mobile/Containers" };
     }
 
+    NSString *src = @"none";
+    NSLock *cl2 = CarrierLock();
+    [cl2 lock];
+    src = gCarrierSource ?: @"none";
+    [cl2 unlock];
+
     NSMutableDictionary *result = [TraversalResolve(carrier, blob, item, canonical) mutableCopy];
+    result[@"carrierSource"] = src;
     result[@"ok"] = @([result[@"state"] isEqualToString:@"wrapper"] &&
                       [result[@"urlMatches"] boolValue] && [result[@"afterOpenError"] intValue] == 0);
     return result;

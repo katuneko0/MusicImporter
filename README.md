@@ -13,6 +13,8 @@
   - 対応項目: アートワーク、タイトル、アーティスト、アルバム、アルバムアーティスト、ジャンル、年、トラック番号 / 総数、ディスク番号 / 総数
 - **進捗表示付きバッチインポート**: バックアップを自動保存した上で、1曲ずつ順番に音声ファイルコピー・ライブラリ登録・結果サマリー表示を行います（一部の曲が失敗しても残りの曲は継続されます）。
 - **インポート履歴と削除**: 取り込んだ曲の履歴を一覧表示し、スワイプ操作でライブラリおよび保存先ストレージから削除できます（削除前にも自動バックアップを保存します）。
+- **自己診断画面（読み取り専用）**: 「このアプリについて」または「インポート履歴」画面から開くことができ、履歴にある各曲のライブラリ DB 行の有無・アートワークの有無、現在の署名種別およびプロファイル有効期限を読み取り専用で確認し、同じ内容をテキストとしてコピー・共有できます。また、ライブラリ DB から MusicImporter で取り込んだとみられる未保護の候補曲（英大文字 8 文字の `.mp3` / `.m4a` / `.aac` ファイル名）を検出し、選択した曲をアプリ内インポート履歴へ復元できます（復元時は履歴 plist のみを更新し、DB へは書き込みません）。
+- **Dynamic Island / バナー トースト通知**: 取り込み完了・エラー・削除・コピーなどの通知を、端末（Dynamic Island / ノッチ / バナー / iPad）に応じた上部トーストで表示します。
 - **安全設計**: 変更前の自動バックアップ保持、失敗時のトランザクションロールバックとコピー済みファイル削除を標準で行います。
 
 ---
@@ -20,7 +22,7 @@
 ## 動作要件
 
 - iOS 16.0 以降の iPhone / iPad（arm64）
-- **「設定」アプリで Siri がオンになっていること**（ライブラリアクセス権限の取得に使用します）
+- **「設定」アプリで Siri がオンになっていること**（ライブラリアクセス権限の取得に使用します。なお、iCloud Drive がオフ／未設定の環境でもアプリ内 Documents の `.carrier` フォールバックにより動作するため iCloud Drive は不要です）
 - 純正「ミュージック」アプリに参照用の楽曲データ（ローカルまたはキャッシュ済み曲）が 1 曲以上存在すること
 
 ---
@@ -61,8 +63,16 @@
 
 ---
 
+## 更新履歴
+
+- **1.0.1**: 読み取り専用の自己診断画面（「このアプリについて」／「インポート履歴」から利用可能。履歴楽曲ごとの DB 行・アートワーク有無、署名種別・有効期限表示、DB からの取り込み候補検出とアプリ内履歴復元、テキストコピー／共有）、Dynamic Island / ノッチ / バナー対応の上部トースト通知（単発通知向け）、および iCloud Drive オフ環境向けのローカル `.carrier` フォールバック（iCloud Drive 不要化）を追加。
+
+---
+
 ## ライセンス・謝辞 (GNU GPL v3.0)
 
 - Author: **Katuneko** (`com.katuneko.musicimporter`)
 - Libraries / Access Core: **hotd0g by lostfnm / Simon Münch** (`https://github.com/lostfnm/hotd0g`)
-- 本ソフトウェアは **GNU General Public License v3.0 (GPL-3.0)** の下で配布されています。ライセンス全文は [`LICENSE`](LICENSE) を参照してください。
+- Local `.carrier` Fallback Pattern: **ForceDuoApp** (`https://github.com/34306/ForceDuoApp`, GPL-3.0; CloudDocs 不在時に自アプリ Documents 内 `.carrier` ブックマークを使用する方式を参照)
+- Toast UI Concept / Attribution: **MAks10-10/Dynamic-Island-Toast** (`https://github.com/MAks10-10/Dynamic-Island-Toast`, Copyright (c) 2026 DynamicIslandToast contributors, **MIT License**; Objective-C UIKit 移植版)
+- 本ソフトウェアおよび `vendor/hotd0g` は **GNU General Public License v3.0 (GPL-3.0)** の下で配布されています。ライセンス全文は [`LICENSE`](LICENSE) を参照してください。

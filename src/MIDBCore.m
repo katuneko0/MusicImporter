@@ -3521,4 +3521,670 @@ static BOOL MIDeleteAbortTxn(sqlite3 *db, MILogger *logger, NSString *msg, NSErr
     return YES;
 }
 
+static NSDictionary<NSString *, NSString *> *MILoadColumnMapViaSelectZero(sqlite3 *db, NSString *tableName, BOOL *outOK) {
+    if (outOK) *outOK = NO;
+    NSMutableDictionary<NSString *, NSString *> *cols = [NSMutableDictionary dictionary];
+    if (!tableName.length) return cols;
+
+    NSString *sql = [NSString stringWithFormat:@"SELECT * FROM %@ LIMIT 0;", MIQuoteIdent(tableName)];
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK) {
+        return cols;
+    }
+    int count = sqlite3_column_count(stmt);
+    for (int i = 0; i < count; i++) {
+        const char *cname = sqlite3_column_name(stmt, i);
+        if (cname) {
+            NSString *actual = [NSString stringWithUTF8String:cname];
+            [cols setObject:actual forKey:actual.lowercaseString];
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (outOK) *outOK = (count > 0);
+    return cols;
+}
+
+static NSString *MIFirstMatchingColumn(NSDictionary<NSString *, NSString *> *colMap, NSArray<NSString *> *candidates) {
+    for (NSString *cand in candidates) {
+        NSString *hit = [colMap objectForKey:cand.lowercaseString];
+        if (hit.length) return hit;
+    }
+    return nil;
+}
+
+static BOOL MICheckArtworkTokensForEntity(sqlite3 *db,
+                                          NSString * _Nullable artTokenTable,
+                                          NSDictionary<NSString *, NSString *> *artTokenCols,
+                                          NSString * _Nullable bestArtTable,
+                                          NSDictionary<NSString *, NSString *> *bestArtCols,
+                                          int64_t entityPID,
+                                          NSMutableArray<NSString *> * _Nullable outTokens) {
+    BOOL found = NO;
+    if (artTokenTable.length) {
+        NSString *epCol = [artTokenCols objectForKey:@"entity_pid"];
+        NSString *tokCol = [artTokenCols objectForKey:@"artwork_token"];
+        if (epCol.length && tokCol.length) {
+            NSString *sql = [NSString stringWithFormat:@"SELECT %@ FROM %@ WHERE %@ = ?;",
+                             MIQuoteIdent(tokCol), MIQuoteIdent(artTokenTable), MIQuoteIdent(epCol)];
+            sqlite3_stmt *stmt = NULL;
+            if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(stmt, 1, entityPID);
+                while (sqlite3_step(stmt) == SQLITE_ROW) {
+                    const unsigned char *txt = sqlite3_column_text(stmt, 0);
+                    if (txt && txt[0] != '\0') {
+                        NSString *t = [NSString stringWithUTF8String:(const char *)txt];
+                        if (t.length > 0) {
+                            found = YES;
+                            if (outTokens && ![outTokens containsObject:t]) [outTokens addObject:t];
+                        }
+                    }
+                }
+                sqlite3_finalize(stmt);
+            }
+        }
+    }
+    if (bestArtTable.length) {
+        NSString *epCol = [bestArtCols objectForKey:@"entity_pid"];
+        NSString *availCol = [bestArtCols objectForKey:@"available_artwork_token"];
+        if (epCol.length && availCol.length) {
+            NSString *sql = [NSString stringWithFormat:@"SELECT %@ FROM %@ WHERE %@ = ?;",
+                             MIQuoteIdent(availCol), MIQuoteIdent(bestArtTable), MIQuoteIdent(epCol)];
+            sqlite3_stmt *stmt = NULL;
+            if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(stmt, 1, entityPID);
+                while (sqlite3_step(stmt) == SQLITE_ROW) {
+                    const unsigned char *txt = sqlite3_column_text(stmt, 0);
+                    if (txt && txt[0] != '\0') {
+                        NSString *t = [NSString stringWithUTF8String:(const char *)txt];
+                        if (t.length > 0) {
+                            found = YES;
+                            if (outTokens && ![outTokens containsObject:t]) [outTokens addObject:t];
+                        }
+                    }
+                }
+                sqlite3_finalize(stmt);
+            }
+        }
+    }
+    return found;
+}
+
+static void MIInspectArtworkStatusForTrack(sqlite3 *db,
+                                         NSString * _Nullable artTokenTable,
+                                         NSDictionary<NSString *, NSString *> *artTokenCols,
+                                         NSString * _Nullable bestArtTable,
+                                         NSDictionary<NSString *, NSString *> *bestArtCols,
+                                         NSString * _Nullable artTable,
+                                         NSString * _Nullable artTableTokCol,
+                                         int64_t pid,
+                                         int64_t albumPID,
+                                         NSString * _Nullable legacyCacheID,
+                                         BOOL *outHasArtwork,
+                                         BOOL *outHasArtworkFileRow,
+                                         BOOL *outHasAlbumArtwork) {
+    BOOL hasArtwork = NO;
+    BOOL hasArtworkFileRow = NO;
+    BOOL hasAlbumArtwork = NO;
+
+    NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+    BOOL hasItemToken = MICheckArtworkTokensForEntity(db, artTokenTable, artTokenCols,
+                                                      bestArtTable, bestArtCols,
+                                                      pid, tokens);
+    if (hasItemToken) {
+        hasArtwork = YES;
+    } else if (!artTokenTable.length && !bestArtTable.length &&
+               legacyCacheID.length > 0 && ![legacyCacheID isEqualToString:@"0"]) {
+        hasArtwork = YES;
+    }
+
+    if (artTable.length && artTableTokCol.length && tokens.count > 0) {
+        NSString *aSQL = [NSString stringWithFormat:@"SELECT COUNT(*) FROM %@ WHERE %@ = ?;",
+                          MIQuoteIdent(artTable), MIQuoteIdent(artTableTokCol)];
+        for (NSString *tok in tokens) {
+            sqlite3_stmt *aStmt = NULL;
+            if (sqlite3_prepare_v2(db, aSQL.UTF8String, -1, &aStmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(aStmt, 1, tok.UTF8String, -1, SQLITE_TRANSIENT);
+                if (sqlite3_step(aStmt) == SQLITE_ROW && sqlite3_column_int64(aStmt, 0) > 0) {
+                    hasArtworkFileRow = YES;
+                }
+                sqlite3_finalize(aStmt);
+            }
+            if (hasArtworkFileRow) break;
+        }
+    }
+
+    if (!hasArtwork && albumPID > 0) {
+        hasAlbumArtwork = MICheckArtworkTokensForEntity(db, artTokenTable, artTokenCols,
+                                                        bestArtTable, bestArtCols,
+                                                        albumPID, nil);
+    }
+
+    if (outHasArtwork) *outHasArtwork = hasArtwork;
+    if (outHasArtworkFileRow) *outHasArtworkFileRow = hasArtworkFileRow;
+    if (outHasAlbumArtwork) *outHasAlbumArtwork = hasAlbumArtwork;
+}
+
+static BOOL MIIsMusicImporterLocationFilename(NSString *loc) {
+    if (!loc.length || [loc hasSuffix:@"/"]) return NO;
+    NSString *base = [loc lastPathComponent];
+    if (!base.length) return NO;
+    NSString *ext = [base pathExtension].lowercaseString;
+    if (!([ext isEqualToString:@"mp3"] || [ext isEqualToString:@"m4a"] || [ext isEqualToString:@"aac"])) {
+        return NO;
+    }
+    NSString *stem = [base stringByDeletingPathExtension];
+    if (stem.length != 8) return NO;
+    for (NSUInteger i = 0; i < 8; i++) {
+        unichar c = [stem characterAtIndex:i];
+        if (c < 'A' || c > 'Z') return NO;
+    }
+    return YES;
+}
+
+static int64_t MIUnixEpochFromML3Timestamp(double raw) {
+    if (raw <= 10000000.0) return 0;
+    if (raw > 1.2e12) return (int64_t)llround(raw / 1000.0);
+    if (raw > 1.0e11) return (int64_t)llround((raw / 1000.0) + 978307200.0);
+    if (raw >= 3.0e9) return (int64_t)llround(raw - 2082844800.0);
+    if (raw > 1.3e9) return (int64_t)llround(raw);
+    return (int64_t)llround(raw + 978307200.0);
+}
+
+static NSString * _Nullable MIResolveCandidateFilePathReadOnly(NSString *mediaRoot,
+                                                                NSString *controlDir,
+                                                                NSString * _Nullable baseLocPath,
+                                                                NSString * _Nullable remoteLocPath,
+                                                                NSString *storedLocation) {
+    if (!storedLocation.length) return nil;
+    NSMutableArray<NSString *> *cands = [NSMutableArray array];
+    if ([storedLocation hasPrefix:@"/"]) {
+        MIAddUniqueCandidate(cands, storedLocation);
+    }
+
+    NSString *relLoc = storedLocation;
+    while ([relLoc hasPrefix:@"/"]) relLoc = [relLoc substringFromIndex:1];
+    NSString *baseName = [relLoc lastPathComponent];
+
+    NSArray<NSString *> *basePaths = @[ baseLocPath ?: @"", remoteLocPath ?: @"" ];
+    for (NSString *bpRaw in basePaths) {
+        NSString *bp = bpRaw;
+        while (bp.length > 1 && [bp hasSuffix:@"/"]) {
+            bp = [bp substringToIndex:bp.length - 1];
+        }
+        if (!bp.length) continue;
+        if ([bp hasPrefix:@"/"]) {
+            if (relLoc.length) MIAddUniqueCandidate(cands, [bp stringByAppendingPathComponent:relLoc]);
+            if (baseName.length) MIAddUniqueCandidate(cands, [bp stringByAppendingPathComponent:baseName]);
+        } else {
+            if (relLoc.length) MIAddUniqueCandidate(cands, [mediaRoot stringByAppendingPathComponent:relLoc]);
+            NSString *blMedia = [mediaRoot stringByAppendingPathComponent:bp];
+            if (relLoc.length) MIAddUniqueCandidate(cands, [blMedia stringByAppendingPathComponent:relLoc]);
+            if (baseName.length) MIAddUniqueCandidate(cands, [blMedia stringByAppendingPathComponent:baseName]);
+            NSString *blCtrl = [controlDir stringByAppendingPathComponent:bp];
+            if (relLoc.length) MIAddUniqueCandidate(cands, [blCtrl stringByAppendingPathComponent:relLoc]);
+            if (baseName.length) MIAddUniqueCandidate(cands, [blCtrl stringByAppendingPathComponent:baseName]);
+        }
+    }
+
+    if (relLoc.length) {
+        MIAddUniqueCandidate(cands, [mediaRoot stringByAppendingPathComponent:relLoc]);
+        MIAddUniqueCandidate(cands, [[mediaRoot stringByAppendingPathComponent:@"Music"] stringByAppendingPathComponent:relLoc]);
+        MIAddUniqueCandidate(cands, [[controlDir stringByAppendingPathComponent:@"Music"] stringByAppendingPathComponent:relLoc]);
+        MIAddUniqueCandidate(cands, [controlDir stringByAppendingPathComponent:relLoc]);
+    }
+
+    for (NSString *cand in cands) {
+        struct stat st;
+        if (stat(cand.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
+            return cand;
+        }
+    }
+    return nil;
+}
+
+static NSDictionary<NSString *, NSString *> *MILoadDiagnosticTableMap(sqlite3 *db, NSError **error) {
+    NSMutableDictionary<NSString *, NSString *> *tableMap = [NSMutableDictionary dictionary];
+    const char *tblSQL =
+        "SELECT name FROM sqlite_master "
+        "WHERE type = 'table' "
+        "AND lower(name) IN ('item', 'item_extra', 'item_state', 'item_store', 'item_artist', 'album_artist', 'album', 'base_location', 'artwork_token', 'best_artwork_token', 'artwork');";
+    sqlite3_stmt *tStmt = NULL;
+    int rc = sqlite3_prepare_v2(db, tblSQL, -1, &tStmt, NULL);
+    if (rc != SQLITE_OK) {
+        if (error) *error = MIDBError(rc, [NSString stringWithFormat:@"データベース構造の読み取りに失敗しました: %s", sqlite3_errmsg(db)]);
+        return nil;
+    }
+    while (sqlite3_step(tStmt) == SQLITE_ROW) {
+        const unsigned char *cname = sqlite3_column_text(tStmt, 0);
+        if (cname) {
+            NSString *actual = [NSString stringWithUTF8String:(const char *)cname];
+            [tableMap setObject:actual forKey:actual.lowercaseString];
+        }
+    }
+    sqlite3_finalize(tStmt);
+    return [tableMap copy];
+}
+
++ (nullable NSDictionary<NSNumber *, NSDictionary *> *)inspectHistoryItemPIDs:(NSArray<NSNumber *> *)itemPIDs
+                                                              inDatabaseAtPath:(NSString *)dbPath
+                                                                   tempCopyDir:(nullable NSString *)tempCopyDir
+                                                                         error:(NSError * _Nullable * _Nullable)error {
+    if (!dbPath.length) {
+        if (error) *error = MIDBError(EINVAL, @"データベースのパスが指定されていません。");
+        return nil;
+    }
+
+    NSString *openPath = dbPath;
+    NSString *createdTempSubdir = nil;
+    if (tempCopyDir.length > 0) {
+        if (!MICopyReadOnlySnapshot(dbPath, tempCopyDir, &createdTempSubdir, &openPath, error)) {
+            return nil;
+        }
+    }
+
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(openPath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL);
+    if (rc != SQLITE_OK || !db) {
+        if (error) {
+            *error = MIDBError(rc, [NSString stringWithFormat:@"データベースを読み取り専用で開けませんでした (%d): %s",
+                                    rc, db ? sqlite3_errmsg(db) : "alloc"]);
+        }
+        if (db) sqlite3_close(db);
+        if (createdTempSubdir) [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+        return nil;
+    }
+
+    sqlite3_busy_timeout(db, 3000);
+
+    NSDictionary<NSString *, NSString *> *tableMap = MILoadDiagnosticTableMap(db, error);
+    if (!tableMap) {
+        sqlite3_close(db);
+        if (createdTempSubdir) [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+        return nil;
+    }
+
+    NSString *itemTable = [tableMap objectForKey:@"item"];
+    if (!itemTable.length) {
+        if (error) *error = MIDBError(ENOENT, @"ミュージックライブラリの構造を確認できませんでした（item テーブルが見つかりません）。");
+        sqlite3_close(db);
+        if (createdTempSubdir) [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+        return nil;
+    }
+
+    BOOL itemOK = NO;
+    NSDictionary<NSString *, NSString *> *itemCols = MILoadColumnMapViaSelectZero(db, itemTable, &itemOK);
+    NSString *itemPKCol = MIFirstMatchingColumn(itemCols, @[ @"item_pid", @"pid", @"id" ]);
+    if (!itemOK || !itemPKCol.length) {
+        if (error) *error = MIDBError(EINVAL, @"item テーブルのキー列を読み取れませんでした。");
+        sqlite3_close(db);
+        if (createdTempSubdir) [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+        return nil;
+    }
+    NSString *itemAlbumCol = [itemCols objectForKey:@"album_pid"];
+
+    NSString *extraTable = [tableMap objectForKey:@"item_extra"];
+    NSDictionary<NSString *, NSString *> *extraCols = extraTable.length ? MILoadColumnMapViaSelectZero(db, extraTable, NULL) : @{};
+    NSString *extraPKCol = MIFirstMatchingColumn(extraCols, @[ @"item_pid", @"pid", @"id" ]);
+    NSString *extraCacheCol = [extraCols objectForKey:@"artwork_cache_id"];
+
+    NSString *artTokenTable = [tableMap objectForKey:@"artwork_token"];
+    NSDictionary<NSString *, NSString *> *artTokenCols = artTokenTable.length ? MILoadColumnMapViaSelectZero(db, artTokenTable, NULL) : @{};
+
+    NSString *bestArtTable = [tableMap objectForKey:@"best_artwork_token"];
+    NSDictionary<NSString *, NSString *> *bestArtCols = bestArtTable.length ? MILoadColumnMapViaSelectZero(db, bestArtTable, NULL) : @{};
+
+    NSString *artTable = [tableMap objectForKey:@"artwork"];
+    NSDictionary<NSString *, NSString *> *artCols = artTable.length ? MILoadColumnMapViaSelectZero(db, artTable, NULL) : @{};
+    NSString *artTableTokCol = [artCols objectForKey:@"artwork_token"];
+
+    NSMutableDictionary<NSNumber *, NSDictionary *> *results = [NSMutableDictionary dictionary];
+    for (NSNumber *pidNum in itemPIDs) {
+        int64_t pid = [pidNum longLongValue];
+        BOOL dbRowExists = NO;
+        BOOL itemExtraExists = NO;
+        BOOL hasArtwork = NO;
+        BOOL hasArtworkFileRow = NO;
+        BOOL hasAlbumArtwork = NO;
+        int64_t albumPID = 0;
+
+        NSString *itemSQL = itemAlbumCol.length
+            ? [NSString stringWithFormat:@"SELECT %@, COALESCE(%@, 0) FROM %@ WHERE %@ = ? LIMIT 1;",
+               MIQuoteIdent(itemPKCol), MIQuoteIdent(itemAlbumCol), MIQuoteIdent(itemTable), MIQuoteIdent(itemPKCol)]
+            : [NSString stringWithFormat:@"SELECT %@ FROM %@ WHERE %@ = ? LIMIT 1;",
+               MIQuoteIdent(itemPKCol), MIQuoteIdent(itemTable), MIQuoteIdent(itemPKCol)];
+        sqlite3_stmt *iStmt = NULL;
+        if (sqlite3_prepare_v2(db, itemSQL.UTF8String, -1, &iStmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(iStmt, 1, pid);
+            if (sqlite3_step(iStmt) == SQLITE_ROW) {
+                dbRowExists = YES;
+                if (itemAlbumCol.length) {
+                    albumPID = sqlite3_column_int64(iStmt, 1);
+                }
+            }
+            sqlite3_finalize(iStmt);
+        }
+
+        NSString *legacyCacheID = nil;
+        if (extraTable.length && extraPKCol.length) {
+            NSString *exSQL = extraCacheCol.length
+                ? [NSString stringWithFormat:@"SELECT COALESCE(%@, '') FROM %@ WHERE %@ = ? LIMIT 1;",
+                   MIQuoteIdent(extraCacheCol), MIQuoteIdent(extraTable), MIQuoteIdent(extraPKCol)]
+                : [NSString stringWithFormat:@"SELECT 1 FROM %@ WHERE %@ = ? LIMIT 1;",
+                   MIQuoteIdent(extraTable), MIQuoteIdent(extraPKCol)];
+            sqlite3_stmt *eStmt = NULL;
+            if (sqlite3_prepare_v2(db, exSQL.UTF8String, -1, &eStmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(eStmt, 1, pid);
+                if (sqlite3_step(eStmt) == SQLITE_ROW) {
+                    itemExtraExists = YES;
+                    if (extraCacheCol.length) {
+                        const unsigned char *ct = sqlite3_column_text(eStmt, 0);
+                        if (ct) legacyCacheID = [NSString stringWithUTF8String:(const char *)ct];
+                    }
+                }
+                sqlite3_finalize(eStmt);
+            }
+        }
+
+        if (dbRowExists) {
+            MIInspectArtworkStatusForTrack(db, artTokenTable, artTokenCols,
+                                           bestArtTable, bestArtCols,
+                                           artTable, artTableTokCol,
+                                           pid, albumPID, legacyCacheID,
+                                           &hasArtwork, &hasArtworkFileRow, &hasAlbumArtwork);
+        }
+
+        NSMutableDictionary *entryDict = [NSMutableDictionary dictionary];
+        [entryDict setObject:[NSNumber numberWithBool:dbRowExists] forKey:@"dbRowExists"];
+        [entryDict setObject:[NSNumber numberWithBool:itemExtraExists] forKey:@"itemExtraExists"];
+        [entryDict setObject:[NSNumber numberWithBool:hasArtwork] forKey:@"hasArtwork"];
+        [entryDict setObject:[NSNumber numberWithBool:hasArtworkFileRow] forKey:@"hasArtworkFileRow"];
+        [entryDict setObject:[NSNumber numberWithBool:(artTable.length > 0)] forKey:@"artworkTablePresent"];
+        [entryDict setObject:[NSNumber numberWithBool:hasAlbumArtwork] forKey:@"hasAlbumArtwork"];
+        [entryDict setObject:[NSNumber numberWithLongLong:albumPID] forKey:@"albumPID"];
+        [results setObject:[entryDict copy] forKey:pidNum];
+    }
+
+    sqlite3_close(db);
+    if (createdTempSubdir) {
+        [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+    }
+    return [results copy];
+}
+
++ (nullable NSArray<NSDictionary *> *)detectImportCandidateTracksInDatabaseAtPath:(NSString *)dbPath
+                                                                      tempCopyDir:(nullable NSString *)tempCopyDir
+                                                                        mediaRoot:(nullable NSString *)mediaRoot
+                                                                            error:(NSError * _Nullable * _Nullable)error {
+    if (!dbPath.length) {
+        if (error) *error = MIDBError(EINVAL, @"データベースのパスが指定されていません。");
+        return nil;
+    }
+
+    NSString *resolvedMediaRoot = mediaRoot.length ? mediaRoot : MIMediaRootFromDBPath(dbPath);
+    NSString *controlDir = MIControlDirFromDBPath(dbPath);
+
+    NSString *openPath = dbPath;
+    NSString *createdTempSubdir = nil;
+    if (tempCopyDir.length > 0) {
+        if (!MICopyReadOnlySnapshot(dbPath, tempCopyDir, &createdTempSubdir, &openPath, error)) {
+            return nil;
+        }
+    }
+
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(openPath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL);
+    if (rc != SQLITE_OK || !db) {
+        if (error) {
+            *error = MIDBError(rc, [NSString stringWithFormat:@"データベースを読み取り専用で開けませんでした (%d): %s",
+                                    rc, db ? sqlite3_errmsg(db) : "alloc"]);
+        }
+        if (db) sqlite3_close(db);
+        if (createdTempSubdir) [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+        return nil;
+    }
+
+    sqlite3_busy_timeout(db, 3000);
+
+    NSDictionary<NSString *, NSString *> *tableMap = MILoadDiagnosticTableMap(db, error);
+    if (!tableMap) {
+        sqlite3_close(db);
+        if (createdTempSubdir) [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+        return nil;
+    }
+
+    NSString *itemTable = [tableMap objectForKey:@"item"];
+    if (!itemTable.length) {
+        if (error) *error = MIDBError(ENOENT, @"ミュージックライブラリの構造を確認できませんでした（item テーブルが見つかりません）。");
+        sqlite3_close(db);
+        if (createdTempSubdir) [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+        return nil;
+    }
+
+    BOOL itemOK = NO;
+    NSDictionary<NSString *, NSString *> *itemCols = MILoadColumnMapViaSelectZero(db, itemTable, &itemOK);
+    NSString *itemPKCol = MIFirstMatchingColumn(itemCols, @[ @"item_pid", @"pid", @"id" ]);
+    if (!itemOK || !itemPKCol.length) {
+        if (error) *error = MIDBError(EINVAL, @"item テーブルのキー列を読み取れませんでした。");
+        sqlite3_close(db);
+        if (createdTempSubdir) [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+        return nil;
+    }
+
+    NSString *itemInLibCol = [itemCols objectForKey:@"in_my_library"];
+    NSString *itemAlbumCol = [itemCols objectForKey:@"album_pid"];
+    NSString *itemArtistCol = [itemCols objectForKey:@"item_artist_pid"];
+    NSString *itemAlbArtistCol = [itemCols objectForKey:@"album_artist_pid"];
+    NSString *itemDateAddedCol = [itemCols objectForKey:@"date_added"];
+    NSString *itemBaseLocCol = [itemCols objectForKey:@"base_location_id"];
+    NSString *itemRemoteLocCol = [itemCols objectForKey:@"remote_location_id"];
+    NSString *itemProtCol = MIFirstMatchingColumn(itemCols, @[ @"is_protected", @"protection_type" ]);
+
+    NSString *extraTable = [tableMap objectForKey:@"item_extra"];
+    NSDictionary<NSString *, NSString *> *extraCols = extraTable.length ? MILoadColumnMapViaSelectZero(db, extraTable, NULL) : @{};
+    NSString *extraPKCol = MIFirstMatchingColumn(extraCols, @[ @"item_pid", @"pid", @"id" ]);
+    NSString *extraTitleCol = [extraCols objectForKey:@"title"];
+    NSString *extraLocCol = [extraCols objectForKey:@"location"];
+    NSString *extraCacheCol = [extraCols objectForKey:@"artwork_cache_id"];
+    NSString *extraProtCol = MIFirstMatchingColumn(extraCols, @[ @"protection_type", @"is_protected" ]);
+
+    NSString *stateTable = [tableMap objectForKey:@"item_state"];
+    NSDictionary<NSString *, NSString *> *stateCols = stateTable.length ? MILoadColumnMapViaSelectZero(db, stateTable, NULL) : @{};
+    NSString *statePKCol = MIFirstMatchingColumn(stateCols, @[ @"item_pid", @"pid", @"id" ]);
+    NSString *stateProtCol = MIFirstMatchingColumn(stateCols, @[ @"is_protected", @"protection_type" ]);
+    NSString *stateTitleCol = [stateCols objectForKey:@"title"];
+    NSString *stateLocCol = [stateCols objectForKey:@"location"];
+
+    NSString *storeTable = [tableMap objectForKey:@"item_store"];
+    NSDictionary<NSString *, NSString *> *storeCols = storeTable.length ? MILoadColumnMapViaSelectZero(db, storeTable, NULL) : @{};
+    NSString *storePKCol = MIFirstMatchingColumn(storeCols, @[ @"item_pid", @"pid", @"id" ]);
+    NSString *storeProtCol = [storeCols objectForKey:@"is_protected"];
+    NSString *storeSubCol = [storeCols objectForKey:@"is_subscription"];
+
+    NSString *artistTable = [tableMap objectForKey:@"item_artist"];
+    NSDictionary<NSString *, NSString *> *artistCols = artistTable.length ? MILoadColumnMapViaSelectZero(db, artistTable, NULL) : @{};
+    NSString *artistPKCol = MIFirstMatchingColumn(artistCols, @[ @"item_artist_pid", @"pid", @"id" ]);
+    NSString *artistNameCol = [artistCols objectForKey:@"item_artist"];
+
+    NSString *albArtistTable = [tableMap objectForKey:@"album_artist"];
+    NSDictionary<NSString *, NSString *> *albArtistCols = albArtistTable.length ? MILoadColumnMapViaSelectZero(db, albArtistTable, NULL) : @{};
+    NSString *albArtistPKCol = MIFirstMatchingColumn(albArtistCols, @[ @"album_artist_pid", @"pid", @"id" ]);
+    NSString *albArtistNameCol = [albArtistCols objectForKey:@"album_artist"];
+
+    NSString *albumTable = [tableMap objectForKey:@"album"];
+    NSDictionary<NSString *, NSString *> *albumCols = albumTable.length ? MILoadColumnMapViaSelectZero(db, albumTable, NULL) : @{};
+    NSString *albumPKCol = MIFirstMatchingColumn(albumCols, @[ @"album_pid", @"pid", @"id" ]);
+    NSString *albumNameCol = [albumCols objectForKey:@"album"];
+
+    NSString *baseLocTable = [tableMap objectForKey:@"base_location"];
+    NSDictionary<NSString *, NSString *> *baseLocCols = baseLocTable.length ? MILoadColumnMapViaSelectZero(db, baseLocTable, NULL) : @{};
+    NSString *baseLocPKCol = [baseLocCols objectForKey:@"base_location_id"];
+    NSString *baseLocPathCol = [baseLocCols objectForKey:@"path"];
+
+    NSString *artTokenTable = [tableMap objectForKey:@"artwork_token"];
+    NSDictionary<NSString *, NSString *> *artTokenCols = artTokenTable.length ? MILoadColumnMapViaSelectZero(db, artTokenTable, NULL) : @{};
+
+    NSString *bestArtTable = [tableMap objectForKey:@"best_artwork_token"];
+    NSDictionary<NSString *, NSString *> *bestArtCols = bestArtTable.length ? MILoadColumnMapViaSelectZero(db, bestArtTable, NULL) : @{};
+
+    NSString *artTable = [tableMap objectForKey:@"artwork"];
+    NSDictionary<NSString *, NSString *> *artCols = artTable.length ? MILoadColumnMapViaSelectZero(db, artTable, NULL) : @{};
+    NSString *artTableTokCol = [artCols objectForKey:@"artwork_token"];
+
+    BOOL hasExtra = (extraTable.length && extraPKCol.length);
+    BOOL hasState = (stateTable.length && statePKCol.length);
+    BOOL hasStore = (storeTable.length && storePKCol.length);
+    BOOL hasArtist = (artistTable.length && artistPKCol.length && artistNameCol.length && itemArtistCol.length);
+    BOOL hasAlbArtist = (albArtistTable.length && albArtistPKCol.length && albArtistNameCol.length && itemAlbArtistCol.length);
+    BOOL hasAlbum = (albumTable.length && albumPKCol.length && albumNameCol.length && itemAlbumCol.length);
+    BOOL hasBaseLoc = (baseLocTable.length && baseLocPKCol.length && baseLocPathCol.length && itemBaseLocCol.length);
+    BOOL hasRemoteLoc = (baseLocTable.length && baseLocPKCol.length && baseLocPathCol.length && itemRemoteLocCol.length);
+
+    NSMutableString *sql = [NSMutableString string];
+    [sql appendFormat:@"SELECT i.%@ AS pid, ", MIQuoteIdent(itemPKCol)];
+    [sql appendString:(itemAlbumCol.length ? [NSString stringWithFormat:@"COALESCE(i.%@, 0) AS alb_pid, ", MIQuoteIdent(itemAlbumCol)] : @"0 AS alb_pid, ")];
+    [sql appendString:(itemInLibCol.length ? [NSString stringWithFormat:@"COALESCE(i.%@, 0) AS in_lib, ", MIQuoteIdent(itemInLibCol)] : @"1 AS in_lib, ")];
+    [sql appendString:(itemDateAddedCol.length ? [NSString stringWithFormat:@"CAST(COALESCE(i.%@, 0) AS REAL) AS date_added_val, ", MIQuoteIdent(itemDateAddedCol)] : @"0.0 AS date_added_val, ")];
+    [sql appendString:(hasExtra && extraTitleCol.length ? [NSString stringWithFormat:@"COALESCE(e.%@, '') AS extra_title, ", MIQuoteIdent(extraTitleCol)] : @"'' AS extra_title, ")];
+    [sql appendString:(hasExtra && extraLocCol.length ? [NSString stringWithFormat:@"COALESCE(e.%@, '') AS extra_loc, ", MIQuoteIdent(extraLocCol)] : @"'' AS extra_loc, ")];
+    [sql appendString:(hasExtra && extraCacheCol.length ? [NSString stringWithFormat:@"COALESCE(e.%@, '') AS extra_cache, ", MIQuoteIdent(extraCacheCol)] : @"'' AS extra_cache, ")];
+    [sql appendString:(hasState && stateTitleCol.length ? [NSString stringWithFormat:@"COALESCE(st.%@, '') AS state_title, ", MIQuoteIdent(stateTitleCol)] : @"'' AS state_title, ")];
+    [sql appendString:(hasState && stateLocCol.length ? [NSString stringWithFormat:@"COALESCE(st.%@, '') AS state_loc, ", MIQuoteIdent(stateLocCol)] : @"'' AS state_loc, ")];
+    [sql appendString:(hasArtist ? [NSString stringWithFormat:@"COALESCE(ar.%@, '') AS artist_name, ", MIQuoteIdent(artistNameCol)] : @"'' AS artist_name, ")];
+    [sql appendString:(hasAlbArtist ? [NSString stringWithFormat:@"COALESCE(aa.%@, '') AS alb_artist_name, ", MIQuoteIdent(albArtistNameCol)] : @"'' AS alb_artist_name, ")];
+    [sql appendString:(hasAlbum ? [NSString stringWithFormat:@"COALESCE(al.%@, '') AS album_name, ", MIQuoteIdent(albumNameCol)] : @"'' AS album_name, ")];
+    [sql appendString:(hasBaseLoc ? [NSString stringWithFormat:@"COALESCE(bl.%@, '') AS base_path, ", MIQuoteIdent(baseLocPathCol)] : @"'' AS base_path, ")];
+    [sql appendString:(hasRemoteLoc ? [NSString stringWithFormat:@"COALESCE(rl.%@, '') AS remote_path, ", MIQuoteIdent(baseLocPathCol)] : @"'' AS remote_path, ")];
+    [sql appendString:(itemProtCol.length ? [NSString stringWithFormat:@"COALESCE(i.%@, 0) AS i_prot, ", MIQuoteIdent(itemProtCol)] : @"0 AS i_prot, ")];
+    [sql appendString:(hasExtra && extraProtCol.length ? [NSString stringWithFormat:@"COALESCE(e.%@, 0) AS e_prot, ", MIQuoteIdent(extraProtCol)] : @"0 AS e_prot, ")];
+    [sql appendString:(hasState && stateProtCol.length ? [NSString stringWithFormat:@"COALESCE(st.%@, 0) AS st_prot, ", MIQuoteIdent(stateProtCol)] : @"0 AS st_prot, ")];
+    [sql appendString:(hasStore && storeProtCol.length ? [NSString stringWithFormat:@"COALESCE(sr.%@, 0) AS sr_prot, ", MIQuoteIdent(storeProtCol)] : @"0 AS sr_prot, ")];
+    [sql appendString:(hasStore && storeSubCol.length ? [NSString stringWithFormat:@"COALESCE(sr.%@, 0) AS sr_sub ", MIQuoteIdent(storeSubCol)] : @"0 AS sr_sub ")];
+    [sql appendFormat:@"FROM %@ i ", MIQuoteIdent(itemTable)];
+    if (hasExtra) {
+        [sql appendFormat:@"LEFT JOIN %@ e ON i.%@ = e.%@ ", MIQuoteIdent(extraTable), MIQuoteIdent(itemPKCol), MIQuoteIdent(extraPKCol)];
+    }
+    if (hasState) {
+        [sql appendFormat:@"LEFT JOIN %@ st ON i.%@ = st.%@ ", MIQuoteIdent(stateTable), MIQuoteIdent(itemPKCol), MIQuoteIdent(statePKCol)];
+    }
+    if (hasStore) {
+        [sql appendFormat:@"LEFT JOIN %@ sr ON i.%@ = sr.%@ ", MIQuoteIdent(storeTable), MIQuoteIdent(itemPKCol), MIQuoteIdent(storePKCol)];
+    }
+    if (hasArtist) {
+        [sql appendFormat:@"LEFT JOIN %@ ar ON i.%@ = ar.%@ ", MIQuoteIdent(artistTable), MIQuoteIdent(itemArtistCol), MIQuoteIdent(artistPKCol)];
+    }
+    if (hasAlbArtist) {
+        [sql appendFormat:@"LEFT JOIN %@ aa ON i.%@ = aa.%@ ", MIQuoteIdent(albArtistTable), MIQuoteIdent(itemAlbArtistCol), MIQuoteIdent(albArtistPKCol)];
+    }
+    if (hasAlbum) {
+        [sql appendFormat:@"LEFT JOIN %@ al ON i.%@ = al.%@ ", MIQuoteIdent(albumTable), MIQuoteIdent(itemAlbumCol), MIQuoteIdent(albumPKCol)];
+    }
+    if (hasBaseLoc) {
+        [sql appendFormat:@"LEFT JOIN %@ bl ON i.%@ = bl.%@ ", MIQuoteIdent(baseLocTable), MIQuoteIdent(itemBaseLocCol), MIQuoteIdent(baseLocPKCol)];
+    }
+    if (hasRemoteLoc) {
+        [sql appendFormat:@"LEFT JOIN %@ rl ON i.%@ = rl.%@ ", MIQuoteIdent(baseLocTable), MIQuoteIdent(itemRemoteLocCol), MIQuoteIdent(baseLocPKCol)];
+    }
+    if (itemInLibCol.length) {
+        [sql appendFormat:@"WHERE i.%@ = 1 ", MIQuoteIdent(itemInLibCol)];
+    }
+    if (itemDateAddedCol.length) {
+        [sql appendFormat:@"ORDER BY COALESCE(i.%@, 0) DESC, i.%@ DESC;", MIQuoteIdent(itemDateAddedCol), MIQuoteIdent(itemPKCol)];
+    } else {
+        [sql appendFormat:@"ORDER BY i.%@ DESC;", MIQuoteIdent(itemPKCol)];
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    rc = sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        if (error) *error = MIDBError(rc, [NSString stringWithFormat:@"候補曲の検索に失敗しました: %s", sqlite3_errmsg(db)]);
+        sqlite3_close(db);
+        if (createdTempSubdir) [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+        return nil;
+    }
+
+    NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        int64_t pid = sqlite3_column_int64(stmt, 0);
+        int64_t albPID = sqlite3_column_int64(stmt, 1);
+        int64_t inLib = sqlite3_column_int64(stmt, 2);
+        double dateAddedRaw = sqlite3_column_double(stmt, 3);
+
+        const unsigned char *cExTitle = sqlite3_column_text(stmt, 4);
+        const unsigned char *cExLoc = sqlite3_column_text(stmt, 5);
+        const unsigned char *cExCache = sqlite3_column_text(stmt, 6);
+        const unsigned char *cStTitle = sqlite3_column_text(stmt, 7);
+        const unsigned char *cStLoc = sqlite3_column_text(stmt, 8);
+        const unsigned char *cArtist = sqlite3_column_text(stmt, 9);
+        const unsigned char *cAlbArtist = sqlite3_column_text(stmt, 10);
+        const unsigned char *cAlbum = sqlite3_column_text(stmt, 11);
+        const unsigned char *cBasePath = sqlite3_column_text(stmt, 12);
+        const unsigned char *cRemotePath = sqlite3_column_text(stmt, 13);
+
+        int64_t iProt = sqlite3_column_int64(stmt, 14);
+        int64_t eProt = sqlite3_column_int64(stmt, 15);
+        int64_t stProt = sqlite3_column_int64(stmt, 16);
+        int64_t srProt = sqlite3_column_int64(stmt, 17);
+        int64_t srSub = sqlite3_column_int64(stmt, 18);
+
+        if (inLib != 1) continue;
+        if (iProt != 0 || eProt != 0 || stProt != 0 || srProt != 0 || srSub != 0) continue;
+
+        NSString *exLoc = cExLoc ? [NSString stringWithUTF8String:(const char *)cExLoc] : @"";
+        NSString *stLoc = cStLoc ? [NSString stringWithUTF8String:(const char *)cStLoc] : @"";
+        NSString *loc = exLoc.length ? exLoc : stLoc;
+        if (!MIIsMusicImporterLocationFilename(loc)) continue;
+
+        NSString *exTitle = cExTitle ? [NSString stringWithUTF8String:(const char *)cExTitle] : @"";
+        NSString *stTitle = cStTitle ? [NSString stringWithUTF8String:(const char *)cStTitle] : @"";
+        NSString *title = exTitle.length ? exTitle : (stTitle.length ? stTitle : [[loc lastPathComponent] stringByDeletingPathExtension]);
+
+        NSString *artist = cArtist ? [NSString stringWithUTF8String:(const char *)cArtist] : @"";
+        if (!artist.length && cAlbArtist) {
+            artist = [NSString stringWithUTF8String:(const char *)cAlbArtist];
+        }
+        if (!artist.length) artist = @"不明なアーティスト";
+
+        NSString *album = cAlbum ? [NSString stringWithUTF8String:(const char *)cAlbum] : @"";
+        NSString *basePath = cBasePath ? [NSString stringWithUTF8String:(const char *)cBasePath] : @"";
+        NSString *remotePath = cRemotePath ? [NSString stringWithUTF8String:(const char *)cRemotePath] : @"";
+        NSString *legacyCacheID = cExCache ? [NSString stringWithUTF8String:(const char *)cExCache] : @"";
+
+        BOOL hasArtwork = NO;
+        BOOL hasArtworkFileRow = NO;
+        BOOL hasAlbumArtwork = NO;
+        MIInspectArtworkStatusForTrack(db, artTokenTable, artTokenCols,
+                                       bestArtTable, bestArtCols,
+                                       artTable, artTableTokCol,
+                                       pid, albPID, legacyCacheID,
+                                       &hasArtwork, &hasArtworkFileRow, &hasAlbumArtwork);
+
+        NSString *resolvedPath = MIResolveCandidateFilePathReadOnly(resolvedMediaRoot, controlDir,
+                                                                     basePath, remotePath, loc);
+        int64_t importedEpoch = MIUnixEpochFromML3Timestamp(dateAddedRaw);
+
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        [d setObject:[NSNumber numberWithLongLong:pid] forKey:@"itemPID"];
+        [d setObject:(title.length ? title : @"無題") forKey:@"title"];
+        [d setObject:artist forKey:@"artist"];
+        [d setObject:album forKey:@"album"];
+        [d setObject:loc forKey:@"storedLocation"];
+        if (resolvedPath.length) {
+            [d setObject:resolvedPath forKey:@"filePath"];
+        }
+        [d setObject:[NSNumber numberWithBool:hasArtwork] forKey:@"hasArtwork"];
+        [d setObject:[NSNumber numberWithBool:hasArtworkFileRow] forKey:@"hasArtworkFileRow"];
+        [d setObject:[NSNumber numberWithBool:(artTable.length > 0)] forKey:@"artworkTablePresent"];
+        [d setObject:[NSNumber numberWithBool:hasAlbumArtwork] forKey:@"hasAlbumArtwork"];
+        [d setObject:[NSNumber numberWithLongLong:importedEpoch] forKey:@"importedAtEpoch"];
+        [candidates addObject:[d copy]];
+    }
+    sqlite3_finalize(stmt);
+
+    sqlite3_close(db);
+    if (createdTempSubdir) {
+        [[NSFileManager defaultManager] removeItemAtPath:createdTempSubdir error:NULL];
+    }
+    return [candidates copy];
+}
+
 @end

@@ -12,6 +12,8 @@ NS_ASSUME_NONNULL_BEGIN
 @interface MIAboutViewController : UIViewController
 
 - (instancetype)initWithSigningInfo:(nullable MISigningInfo *)signingInfo;
+- (instancetype)initWithSigningInfo:(nullable MISigningInfo *)signingInfo
+                          workQueue:(nullable dispatch_queue_t)workQueue;
 
 @end
 

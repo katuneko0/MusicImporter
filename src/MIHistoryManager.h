@@ -44,6 +44,13 @@ NS_ASSUME_NONNULL_BEGIN
              toPath:(NSString *)plistPath
               error:(NSError * _Nullable * _Nullable)error;
 
+/// Appends entries whose itemPID is not yet present in plistPath (single atomic plist write).
+/// Never writes to MediaLibrary.sqlitedb. Skips duplicates within entries or already saved.
++ (BOOL)appendEntriesIfAbsent:(NSArray<MIHistoryEntry *> *)entries
+                       toPath:(NSString *)plistPath
+                outAddedCount:(nullable NSUInteger *)outAddedCount
+                        error:(NSError * _Nullable * _Nullable)error;
+
 + (BOOL)removeEntryWithItemPID:(int64_t)itemPID
                       fromPath:(NSString *)plistPath
                          error:(NSError * _Nullable * _Nullable)error;

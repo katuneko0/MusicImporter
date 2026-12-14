@@ -12,6 +12,7 @@
 #import "MIHistoryViewController.h"
 #import "MIAboutViewController.h"
 #import "MISigningDetector.h"
+#import "MIIslandToast.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 @interface MIQueuedTrackCell : UITableViewCell
@@ -415,14 +416,16 @@
 
 - (void)onTapAbout:(id)sender {
     (void)sender;
-    MIAboutViewController *vc = [[MIAboutViewController alloc] initWithSigningInfo:self.signingInfo];
+    MIAboutViewController *vc = [[MIAboutViewController alloc] initWithSigningInfo:self.signingInfo
+                                                                         workQueue:self.workQueue];
     [self.navigationController pushViewController:vc animated:YES];
 }
 
 - (void)onTapHistory:(id)sender {
     (void)sender;
     MIHistoryViewController *vc = [[MIHistoryViewController alloc] initWithLogger:self.logger
-                                                                        workQueue:self.workQueue];
+                                                                        workQueue:self.workQueue
+                                                                      signingInfo:self.signingInfo];
     [self.navigationController pushViewController:vc animated:YES];
 }
 
@@ -458,8 +461,9 @@
     NSFileManager *fm = [NSFileManager defaultManager];
     NSError *dirErr = nil;
     if (![fm createDirectoryAtPath:batchDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
-        [self showAlertTitle:@"ファイルを読み込めませんでした"
-                     message:@"一時領域の作成に失敗しました。ストレージの空き容量をご確認ください。"];
+        [MIIslandToast showType:MIIslandToastTypeError
+                          title:@"ファイルを読み込めませんでした"
+                        message:@"一時領域の作成に失敗しました。ストレージの空き容量をご確認ください。"];
         return;
     }
 
@@ -519,7 +523,9 @@
                 ? [NSString stringWithFormat:@"%lu曲を追加しましたが、%lu個のファイルは読み込めませんでした。",
                    (unsigned long)addedCount, (unsigned long)failReadCount]
                 : @"選択されたファイルを読み込めませんでした。";
-            [self showAlertTitle:@"一部のファイルをスキップしました" message:msg];
+            [MIIslandToast showType:(addedCount > 0 ? MIIslandToastTypeWarning : MIIslandToastTypeError)
+                              title:@"一部のファイルをスキップしました"
+                            message:msg];
         }
     });
 }
@@ -556,7 +562,9 @@
                 NSString *msg = siriGuide
                     ? @"設定でSiriをオンにしてからもう一度お試しください。\n改善しない場合は、しばらく待ってから再度お試しください。"
                     : (summary[@"error"] ?: @"取り込みを開始できませんでした。もう一度お試しください。");
-                [self showAlertTitle:@"取り込みできませんでした" message:msg];
+                [MIIslandToast showType:MIIslandToastTypeError
+                                  title:@"取り込みできませんでした"
+                                message:msg];
                 return;
             }
 
@@ -575,18 +583,18 @@
                     if (t.sourcePath.length) {
                         [fm removeItemAtPath:t.sourcePath error:nil];
                     }
-                    if (detailLines.count < 8) {
+                    if (detailLines.count < 3) {
                         [detailLines addObject:[NSString stringWithFormat:@"○ %@", tName]];
                     }
                 } else {
                     [remaining addObject:t];
-                    if (detailLines.count < 8) {
+                    if (detailLines.count < 3) {
                         [detailLines addObject:[NSString stringWithFormat:@"✕ %@（%@）", tName, r[@"error"] ?: @"失敗"]];
                     }
                 }
             }
-            if (count > 8) {
-                [detailLines addObject:[NSString stringWithFormat:@"…ほか %lu 曲", (unsigned long)(count - 8)]];
+            if (count > 3) {
+                [detailLines addObject:[NSString stringWithFormat:@"…ほか %lu 曲", (unsigned long)(count - 3)]];
             }
 
             [self.queuedTracks removeAllObjects];
@@ -598,19 +606,25 @@
 
             NSMutableString *msg = [NSMutableString string];
             if (failCount == 0) {
-                [msg appendFormat:@"%lu曲の取り込みが完了しました。\n\n%@",
+                [msg appendFormat:@"%lu曲の取り込みが完了しました。\n%@",
                  (unsigned long)okCount, [detailLines componentsJoinedByString:@"\n"]];
-                [msg appendString:@"\n\nミュージックアプリを開き直すと表示されます。表示されない場合は端末を再起動してください。"];
-                [self showAlertTitle:@"インポート完了" message:msg];
+                [msg appendString:@"\nミュージックアプリを開き直すと表示されます。表示されない場合は端末を再起動してください。"];
+                [MIIslandToast showType:MIIslandToastTypeSuccess
+                                  title:@"インポート完了"
+                                message:msg];
             } else if (okCount > 0) {
-                [msg appendFormat:@"成功: %lu曲 / 失敗: %lu曲\n\n%@",
+                [msg appendFormat:@"成功: %lu曲 / 失敗: %lu曲\n%@",
                  (unsigned long)okCount, (unsigned long)failCount, [detailLines componentsJoinedByString:@"\n"]];
-                [msg appendString:@"\n\nミュージックアプリを開き直すと表示されます。表示されない場合は端末を再起動してください。"];
-                [self showAlertTitle:@"一部の曲を取り込めませんでした" message:msg];
+                [msg appendString:@"\nミュージックアプリを開き直すと表示されます。表示されない場合は端末を再起動してください。"];
+                [MIIslandToast showType:MIIslandToastTypeWarning
+                                  title:@"一部の曲を取り込めませんでした"
+                                message:msg];
             } else {
-                [msg appendFormat:@"%lu曲を取り込めませんでした。\n\n%@",
+                [msg appendFormat:@"%lu曲を取り込めませんでした。\n%@",
                  (unsigned long)failCount, [detailLines componentsJoinedByString:@"\n"]];
-                [self showAlertTitle:@"インポート失敗" message:msg];
+                [MIIslandToast showType:MIIslandToastTypeError
+                                  title:@"インポート失敗"
+                                message:msg];
             }
         });
     });

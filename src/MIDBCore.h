@@ -73,6 +73,21 @@ typedef BOOL (^MIDBPathGrantBlock)(NSString *path, NSError * _Nullable * _Nullab
                         logger:(nullable MILogger *)logger
                          error:(NSError * _Nullable * _Nullable)error;
 
+/// Inspects item/artwork existence for a list of history item_pids using strictly
+/// SQLITE_OPEN_READONLY and SELECT queries only (never writes or creates backups).
+/// If tempCopyDir is non-nil, copies an O_RDONLY snapshot inside tempCopyDir and cleans it up.
++ (nullable NSDictionary<NSNumber *, NSDictionary *> *)inspectHistoryItemPIDs:(NSArray<NSNumber *> *)itemPIDs
+                                                              inDatabaseAtPath:(NSString *)dbPath
+                                                                   tempCopyDir:(nullable NSString *)tempCopyDir
+                                                                         error:(NSError * _Nullable * _Nullable)error;
+
+/// Scans MediaLibrary.sqlitedb using strictly SQLITE_OPEN_READONLY and SELECT queries only
+/// for MusicImporter-style tracks (in_my_library=1, <8 uppercase A-Z>.{mp3,m4a,aac}, unprotected).
++ (nullable NSArray<NSDictionary *> *)detectImportCandidateTracksInDatabaseAtPath:(NSString *)dbPath
+                                                                      tempCopyDir:(nullable NSString *)tempCopyDir
+                                                                        mediaRoot:(nullable NSString *)mediaRoot
+                                                                            error:(NSError * _Nullable * _Nullable)error;
+
 @end
 
 NS_ASSUME_NONNULL_END
