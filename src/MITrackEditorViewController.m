@@ -453,15 +453,18 @@
             ![self readNumber:self.trackCountField maximum:UINT16_MAX value:&trackCount] ||
             ![self readNumber:self.discNumberField maximum:UINT16_MAX value:&discNumber] ||
             ![self readNumber:self.discCountField maximum:UINT16_MAX value:&discCount]) return;
-        if (trackCount && trackNumber > trackCount) {
+        MITrackMetadata *track = self.tracks.firstObject;
+        // Preserve inconsistent embedded pairs when only unrelated tags were edited.
+        BOOL changedTrack = trackNumber != track.trackNumber || trackCount != track.trackCount;
+        BOOL changedDisc = discNumber != track.discNumber || discCount != track.discCount;
+        if (changedTrack && trackCount && trackNumber > trackCount) {
             [self showError:@"トラック番号が総トラック数を超えています。" forField:self.trackNumberField];
             return;
         }
-        if (discCount && discNumber > discCount) {
+        if (changedDisc && discCount && discNumber > discCount) {
             [self showError:@"ディスク番号が総ディスク数を超えています。" forField:self.discNumberField];
             return;
         }
-        MITrackMetadata *track = self.tracks.firstObject;
         NSString *title = [self.titleField.text stringByTrimmingCharactersInSet:ws];
         if (!title.length) title = track.sourcePath.lastPathComponent.stringByDeletingPathExtension;
         track.title = title.length ? title : @"無題";
