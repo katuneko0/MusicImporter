@@ -87,6 +87,11 @@ static BOOL MIWriteDataAtomicallyPOSIX(NSData *data, NSString *destPath, NSError
 }
 @end
 
+static NSString *MIHistoryString(NSDictionary *row, NSString *key) {
+    id value = [row objectForKey:key];
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
 @implementation MIHistoryManager
 
 + (NSString *)defaultHistoryFilePath {
@@ -112,17 +117,20 @@ static BOOL MIWriteDataAtomicallyPOSIX(NSData *data, NSString *destPath, NSError
     for (id raw in (NSArray *)obj) {
         if (![raw isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *d = (NSDictionary *)raw;
-        int64_t pid = [[d objectForKey:@"itemPID"] longLongValue];
+        id pidValue = [d objectForKey:@"itemPID"];
+        if (![pidValue isKindOfClass:[NSNumber class]] && ![pidValue isKindOfClass:[NSString class]]) continue;
+        int64_t pid = [pidValue longLongValue];
         if (pid == 0) continue;
         MIHistoryEntry *e = [[MIHistoryEntry alloc] init];
-        e.title = [d objectForKey:@"title"] ?: @"Untitled";
-        e.artist = [d objectForKey:@"artist"] ?: @"不明なアーティスト";
-        e.album = [d objectForKey:@"album"] ?: @"";
+        e.title = MIHistoryString(d, @"title") ?: @"Untitled";
+        e.artist = MIHistoryString(d, @"artist") ?: @"不明なアーティスト";
+        e.album = MIHistoryString(d, @"album") ?: @"";
         e.itemPID = pid;
-        e.storedLocation = [d objectForKey:@"storedLocation"] ?: @"";
-        e.filePath = [d objectForKey:@"filePath"] ?: @"";
+        e.storedLocation = MIHistoryString(d, @"storedLocation") ?: @"";
+        e.filePath = MIHistoryString(d, @"filePath") ?: @"";
         id tsVal = [d objectForKey:@"importedAtEpoch"];
-        e.importedAtEpoch = tsVal ? [tsVal longLongValue] : (int64_t)llround([[NSDate date] timeIntervalSince1970]);
+        e.importedAtEpoch = [tsVal isKindOfClass:[NSNumber class]] || [tsVal isKindOfClass:[NSString class]]
+            ? [tsVal longLongValue] : 0;
         [out addObject:e];
     }
     return [out copy];

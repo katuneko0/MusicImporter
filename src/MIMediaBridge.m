@@ -7,8 +7,10 @@
  */
 
 #import "MIMediaBridge.h"
+#if !MI_FILES_ONLY
 #import "Hotd0gShim.h"
 #import "MIDBCore.h"
+#endif
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #include <errno.h>
@@ -17,14 +19,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if !MI_FILES_ONLY
 NSString *const kMIMediaRootPath = @"/private/var/mobile/Media";
 NSString *const kMIiTunesControlPath = @"/private/var/mobile/Media/iTunes_Control";
 NSString *const kMIExpectedDBPath = @"/private/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb";
 
-static NSString *const kMIBridgeErrorDomain = @"com.katuneko.musicimporter.bridge";
-
 static NSString *const kMISiriGuidanceMessage =
     @"設定でSiriをオンにしてからもう一度お試しください。\n改善しない場合は、しばらく待ってから再度お試しください。";
+#endif
+
+static NSString *const kMIBridgeErrorDomain = @"com.katuneko.musicimporter.bridge";
 
 static NSError *MIBridgeError(NSInteger code, NSString *msg) {
     return [NSError errorWithDomain:kMIBridgeErrorDomain
@@ -39,12 +43,17 @@ static NSError *MIBridgeError(NSInteger code, NSString *msg) {
     return paths.firstObject ?: NSTemporaryDirectory();
 }
 
-+ (NSString *)backupsDirectory {
-    return [[self documentsDirectory] stringByAppendingPathComponent:@"Backups"];
++ (NSString *)stagingDirectory {
+#if MI_FILES_ONLY
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"PendingAudio"];
+#else
+    return [[self documentsDirectory] stringByAppendingPathComponent:@"Staging"];
+#endif
 }
 
-+ (NSString *)stagingDirectory {
-    return [[self documentsDirectory] stringByAppendingPathComponent:@"Staging"];
+#if !MI_FILES_ONLY
++ (NSString *)backupsDirectory {
+    return [[self documentsDirectory] stringByAppendingPathComponent:@"Backups"];
 }
 
 + (void)configureShimLoggingWithLogger:(MILogger *)logger {
@@ -212,22 +221,24 @@ static NSError *MIBridgeError(NSInteger code, NSString *msg) {
     }
     return kMIMediaRootPath;
 }
+#endif
 
 + (NSInteger)extractFourDigitYearFromMetadataItem:(AVMetadataItem *)item {
+    NSString *value = [item.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (value.length && [value rangeOfString:@"^([0-9]{1,4}$|[0-9]{4}[-/ ])" options:NSRegularExpressionSearch].location == 0) {
+        return value.integerValue;
+    }
+    if (value.length && [value rangeOfString:@"^[0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{4}$"
+                                   options:NSRegularExpressionSearch].location == 0) {
+        return [[value substringFromIndex:value.length - 4] integerValue];
+    }
+    NSInteger year = value.length ? 0 : item.numberValue.integerValue;
     if (item.dateValue) {
-        NSInteger y = [[NSCalendar currentCalendar] component:NSCalendarUnitYear fromDate:item.dateValue];
-        if (y >= 1900 && y <= 2100) return y;
+        NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        calendar.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        year = [calendar component:NSCalendarUnitYear fromDate:item.dateValue];
     }
-    if (item.numberValue) {
-        NSInteger y = item.numberValue.integerValue;
-        if (y >= 1900 && y <= 2100) return y;
-    }
-    NSString *sval = item.stringValue;
-    if (sval.length >= 4) {
-        NSInteger y = [[sval substringToIndex:4] integerValue];
-        if (y >= 1900 && y <= 2100) return y;
-    }
-    return 0;
+    return year >= 1 && year <= 9999 ? year : 0;
 }
 
 static void MIParseNumberAndTotalFromMetadataItem(AVMetadataItem *item, NSInteger *outNum, NSInteger *outTotal) {
@@ -361,17 +372,19 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
 
         if ([asset statusOfValueForKey:@"commonMetadata" error:nil] == AVKeyValueStatusLoaded) {
             for (AVMetadataItem *item in asset.commonMetadata) {
-                if ([item.identifier isEqualToString:AVMetadataCommonIdentifierTitle] && !title.length) {
+                // ID3 items retain their original identifiers even in commonMetadata.
+                AVMetadataKey key = item.commonKey;
+                if ([key isEqualToString:AVMetadataCommonKeyTitle] && !title.length) {
                     title = item.stringValue;
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierArtist] && !artist.length) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyArtist] && !artist.length) {
                     artist = item.stringValue;
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierAlbumName] && !album.length) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyAlbumName] && !album.length) {
                     album = item.stringValue;
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierType] && !genre.length) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyType] && !genre.length) {
                     genre = item.stringValue;
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierCreationDate] && year == 0) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyCreationDate] && year == 0) {
                     year = [self extractFourDigitYearFromMetadataItem:item];
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierArtwork] && !rawArtwork.length) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyArtwork] && !rawArtwork.length) {
                     rawArtwork = MIExtractRawImageDataFromMetadataItem(item);
                 }
             }
@@ -437,25 +450,36 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
         NSData *normalizedArt = [self normalizeArtworkImageData:rawArtwork];
 
         [asset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *trackErr) {
-            (void)trackErr;
-            double bitRate = 0.0;
-            double sampleRate = 0.0;
             AVAssetTrack *audioTrack = tracks.firstObject;
-            if (audioTrack) {
-                if (audioTrack.estimatedDataRate > 0) {
-                    bitRate = (double)audioTrack.estimatedDataRate;
-                }
-                for (id descObj in audioTrack.formatDescriptions) {
-                    CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)descObj;
-                    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
-                    if (asbd && asbd->mSampleRate > 0) {
-                        sampleRate = asbd->mSampleRate;
-                        break;
+            if (!audioTrack) {
+                NSError *error = trackErr ?: MIBridgeError(EINVAL, @"音声トラックが見つかりません。");
+                if (completion) completion(nil, warning, error);
+                return;
+            }
+            // Fragmented M4A can report twice the playable duration in the container.
+            // Keep normal encoder padding and edit lists, but discard long empty tails.
+            double playableDuration = durationSec;
+            if ([ext isEqualToString:@"m4a"] && audioTrack.canProvideSampleCursors) {
+                AVSampleCursor *last = [audioTrack makeSampleCursorAtLastSampleInDecodeOrder];
+                if (last) {
+                    double end = CMTimeGetSeconds(CMTimeAdd(last.presentationTimeStamp, last.currentSampleDuration));
+                    if (isfinite(end) && end > 0 && (durationSec == 0 || durationSec - end > 1.0)) {
+                        playableDuration = end;
                     }
                 }
             }
-            if (bitRate <= 0.0 && durationSec > 0.0 && fileSize > 0) {
-                bitRate = ((double)fileSize * 8.0) / durationSec;
+            double bitRate = MAX(0.0, audioTrack.estimatedDataRate);
+            double sampleRate = 0.0;
+            for (id descObj in audioTrack.formatDescriptions) {
+                CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)descObj;
+                const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+                if (asbd && asbd->mSampleRate > 0) {
+                    sampleRate = asbd->mSampleRate;
+                    break;
+                }
+            }
+            if ((bitRate <= 0.0 || playableDuration != durationSec) && playableDuration > 0.0 && fileSize > 0) {
+                bitRate = ((double)fileSize * 8.0) / playableDuration;
             }
 
             MITrackMetadata *meta = [[MITrackMetadata alloc] init];
@@ -465,7 +489,7 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
             meta.albumArtist = albumArtist;
             meta.genre = genre;
             meta.composer = composer;
-            meta.durationSeconds = durationSec;
+            meta.durationSeconds = playableDuration;
             meta.trackNumber = trackNum;
             meta.trackCount = trackTotal;
             meta.discNumber = discNum;
@@ -482,6 +506,7 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
     }];
 }
 
+#if !MI_FILES_ONLY
 + (NSDictionary *)executeBatchImportWithTracks:(NSArray<MITrackMetadata *> *)tracks
                                         logger:(MILogger *)logger
                                       progress:(void (^)(NSUInteger, NSUInteger, MITrackMetadata *))progress {
@@ -856,5 +881,6 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
                               outAddedCount:outAddedCount
                                       error:error];
 }
+#endif
 
 @end

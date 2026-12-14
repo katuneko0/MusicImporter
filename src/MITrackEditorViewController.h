@@ -14,6 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithTrack:(MITrackMetadata *)track
                        onSave:(void (^)(MITrackMetadata *updatedTrack))onSave;
 
+/// Applies only the shared fields entered by the user, in place, on Save.
+- (instancetype)initWithTracks:(NSArray<MITrackMetadata *> *)tracks
+                        onSave:(void (^)(void))onSave;
+
 @end
 
 NS_ASSUME_NONNULL_END
