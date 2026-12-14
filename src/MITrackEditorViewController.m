@@ -12,6 +12,7 @@
 
 @interface MITrackEditorViewController () <UITextFieldDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, copy) NSArray<MITrackMetadata *> *tracks;
+@property (nonatomic, assign) BOOL batchEditing;
 @property (nonatomic, copy) void (^onSave)(void);
 
 @property (nonatomic, strong, nullable) NSData *editedArtworkJPEGData;
@@ -37,25 +38,30 @@
 @implementation MITrackEditorViewController
 
 - (instancetype)initWithTrack:(MITrackMetadata *)track onSave:(void (^)(MITrackMetadata *))onSave {
-    return [self initWithTracks:@[track] onSave:^{
+    return [self initWithTracks:@[track] batchEditing:NO onSave:^{
         if (onSave) onSave(track);
     }];
 }
 
 - (instancetype)initWithTracks:(NSArray<MITrackMetadata *> *)tracks onSave:(void (^)(void))onSave {
+    return [self initWithTracks:tracks batchEditing:YES onSave:onSave];
+}
+
+- (instancetype)initWithTracks:(NSArray<MITrackMetadata *> *)tracks batchEditing:(BOOL)batchEditing onSave:(void (^)(void))onSave {
     NSParameterAssert(tracks.count > 0);
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
         _tracks = [tracks copy];
         _onSave = [onSave copy];
-        if (tracks.count == 1) _editedArtworkJPEGData = tracks.firstObject.artworkJPEGData;
+        _batchEditing = batchEditing;
+        if (!batchEditing) _editedArtworkJPEGData = tracks.firstObject.artworkJPEGData;
     }
     return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = self.tracks.count > 1
+    self.title = self.batchEditing
         ? [NSString stringWithFormat:@"%lu曲を一括編集", (unsigned long)self.tracks.count]
         : @"曲情報の編集";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
@@ -71,7 +77,7 @@
                                                                              action:@selector(onTapSave:)];
 
     [self buildFormUI];
-    if (self.tracks.count == 1) [self populateFieldsFromTrack:self.tracks.firstObject];
+    if (!self.batchEditing) [self populateFieldsFromTrack:self.tracks.firstObject];
     [self refreshArtworkPreview];
 }
 
@@ -97,7 +103,7 @@
 
     UITextField *tf = [[UITextField alloc] init];
     tf.translatesAutoresizingMaskIntoConstraints = NO;
-    tf.placeholder = self.tracks.count > 1 ? @"変更しない" : placeholder;
+    tf.placeholder = self.batchEditing ? @"変更しない" : placeholder;
     tf.accessibilityLabel = caption;
     tf.font = [UIFont systemFontOfSize:16];
     tf.textColor = [UIColor labelColor];
@@ -190,7 +196,7 @@
     rootStack.spacing = 16.0;
     [self.scrollView addSubview:rootStack];
 
-    if (self.tracks.count > 1) {
+    if (self.batchEditing) {
         UILabel *hint = [[UILabel alloc] init];
         hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
         hint.adjustsFontForContentSizeCategory = YES;
@@ -275,7 +281,7 @@
         [metaStack.bottomAnchor constraintEqualToAnchor:metaCard.bottomAnchor]
     ]];
 
-    if (self.tracks.count == 1) {
+    if (!self.batchEditing) {
         self.titleField = [self makeFieldRowInStack:metaStack caption:@"タイトル" placeholder:@"曲名（未入力時はファイル名）" keyboardType:UIKeyboardTypeDefault includeSepAfter:YES];
     }
     self.artistField = [self makeFieldRowInStack:metaStack caption:@"アーティスト" placeholder:@"アーティスト名" keyboardType:UIKeyboardTypeDefault includeSepAfter:YES];
@@ -286,7 +292,7 @@
     self.yearField = [self makeFieldRowInStack:metaStack caption:@"年" placeholder:@"例: 2026" keyboardType:UIKeyboardTypeNumberPad includeSepAfter:NO];
     [rootStack addArrangedSubview:metaCard];
 
-    if (self.tracks.count == 1) [rootStack addArrangedSubview:[self makeNumbersCard]];
+    if (!self.batchEditing) [rootStack addArrangedSubview:[self makeNumbersCard]];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -372,7 +378,7 @@
 }
 
 - (NSString *)removeArtworkTitle {
-    return self.tracks.count > 1 ? @"画像の選択を取り消す" : @"アートワークを削除";
+    return self.batchEditing ? @"画像の選択を取り消す" : @"アートワークを削除";
 }
 
 - (void)refreshArtworkPreview {
@@ -424,7 +430,7 @@
 - (void)onTapSave:(id)sender {
     (void)sender;
     [self dismissKeyboard];
-    BOOL batch = self.tracks.count > 1;
+    BOOL batch = self.batchEditing;
     NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
     NSString *artist = [self.artistField.text stringByTrimmingCharactersInSet:ws];
     NSString *album = [self.albumField.text stringByTrimmingCharactersInSet:ws];
