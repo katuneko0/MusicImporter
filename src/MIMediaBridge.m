@@ -224,20 +224,17 @@ static NSError *MIBridgeError(NSInteger code, NSString *msg) {
 #endif
 
 + (NSInteger)extractFourDigitYearFromMetadataItem:(AVMetadataItem *)item {
+    NSString *value = [item.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([value rangeOfString:@"^[0-9]{1,4}($|[-/ ])" options:NSRegularExpressionSearch].location == 0 && value.length) {
+        return value.integerValue;
+    }
+    NSInteger year = item.numberValue.integerValue;
     if (item.dateValue) {
-        NSInteger y = [[NSCalendar currentCalendar] component:NSCalendarUnitYear fromDate:item.dateValue];
-        if (y >= 1900 && y <= 2100) return y;
+        NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        calendar.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        year = [calendar component:NSCalendarUnitYear fromDate:item.dateValue];
     }
-    if (item.numberValue) {
-        NSInteger y = item.numberValue.integerValue;
-        if (y >= 1900 && y <= 2100) return y;
-    }
-    NSString *sval = item.stringValue;
-    if (sval.length >= 4) {
-        NSInteger y = [[sval substringToIndex:4] integerValue];
-        if (y >= 1900 && y <= 2100) return y;
-    }
-    return 0;
+    return year >= 1 && year <= 9999 ? year : 0;
 }
 
 static void MIParseNumberAndTotalFromMetadataItem(AVMetadataItem *item, NSInteger *outNum, NSInteger *outTotal) {
