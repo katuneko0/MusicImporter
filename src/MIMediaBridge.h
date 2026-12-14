@@ -9,26 +9,32 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import "MITypes.h"
+#if !MI_FILES_ONLY
 #import "MILogger.h"
 #import "MIBackupManager.h"
 #import "MIHistoryManager.h"
 #import "MIDiagnostics.h"
 #import "MISigningDetector.h"
+#endif
 
 NS_ASSUME_NONNULL_BEGIN
 
+#if !MI_FILES_ONLY
 extern NSString *const kMIMediaRootPath;
 extern NSString *const kMIiTunesControlPath;
 extern NSString *const kMIExpectedDBPath;
+#endif
 
 @interface MIMediaBridge : NSObject
 
 + (NSString *)documentsDirectory;
-+ (NSString *)backupsDirectory;
 + (NSString *)stagingDirectory;
 
+#if !MI_FILES_ONLY
++ (NSString *)backupsDirectory;
 + (void)configureShimLoggingWithLogger:(nullable MILogger *)logger;
 + (void)logIdentityAndAttributionWithLogger:(nullable MILogger *)logger;
+#endif
 
 /// Normalizes an arbitrary UIImage or encoded image bytes into JPEG (max 1200x1200, quality 0.85).
 + (nullable NSData *)normalizeArtworkFromImage:(nullable UIImage *)image;
@@ -43,6 +49,7 @@ extern NSString *const kMIExpectedDBPath;
 + (void)readMP3MetadataAtURL:(NSURL *)fileURL
                   completion:(void (^)(MITrackMetadata * _Nullable metadata, NSString * _Nullable warning, NSError * _Nullable error))completion;
 
+#if !MI_FILES_ONLY
 /// Sequentially imports one or more tracks using a single DB backup and shared template resolution.
 /// Failure of an individual track never aborts subsequent tracks in the batch.
 + (NSDictionary *)executeBatchImportWithTracks:(NSArray<MITrackMetadata *> *)tracks
@@ -59,7 +66,7 @@ extern NSString *const kMIExpectedDBPath;
 + (BOOL)deleteHistoryEntry:(MIHistoryEntry *)entry
                     logger:(nullable MILogger *)logger
           outSiriGuidance:(BOOL * _Nullable)outSiriGuidance
-                     error:(NSError * _Nullable * _Nullable)error;
+                    error:(NSError * _Nullable * _Nullable)error;
 
 + (nullable MIBackupInfo *)latestBackupWithLogger:(nullable MILogger *)logger error:(NSError * _Nullable * _Nullable)error;
 
@@ -77,6 +84,7 @@ extern NSString *const kMIExpectedDBPath;
                       outAddedCount:(nullable NSUInteger *)outAddedCount
                               error:(NSError * _Nullable * _Nullable)error;
 
+#endif
 @end
 
 NS_ASSUME_NONNULL_END

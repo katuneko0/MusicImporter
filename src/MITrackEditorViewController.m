@@ -8,9 +8,12 @@
 #import "MIMediaBridge.h"
 #import "MIIslandToast.h"
 #import <PhotosUI/PhotosUI.h>
+#import <AVFoundation/AVFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
-@interface MITrackEditorViewController () <UITextFieldDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
+@interface MITrackEditorViewController () <UITextFieldDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate, AVAudioPlayerDelegate>
+@property (nonatomic, strong) AVAudioPlayer *player;
+@property (nonatomic, strong) UIButton *previewButton;
 @property (nonatomic, copy) NSArray<MITrackMetadata *> *tracks;
 @property (nonatomic, assign) BOOL batchEditing;
 @property (nonatomic, copy) void (^onSave)(void);
@@ -84,7 +87,8 @@
 - (UIView *)makeCardContainer {
     UIView *card = [[UIView alloc] init];
     card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    card.layer.cornerRadius = 12.0;
+    card.layer.cornerRadius = 18;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
     return card;
 }
 
@@ -98,18 +102,20 @@
     UILabel *lbl = [[UILabel alloc] init];
     lbl.translatesAutoresizingMaskIntoConstraints = NO;
     lbl.text = caption;
-    lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    lbl.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    lbl.adjustsFontForContentSizeCategory = YES;
     lbl.textColor = [UIColor secondaryLabelColor];
 
     UITextField *tf = [[UITextField alloc] init];
     tf.translatesAutoresizingMaskIntoConstraints = NO;
     tf.placeholder = self.batchEditing ? @"変更しない" : placeholder;
     tf.accessibilityLabel = caption;
-    tf.font = [UIFont systemFontOfSize:16];
+    tf.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    tf.adjustsFontForContentSizeCategory = YES;
     tf.textColor = [UIColor labelColor];
     tf.clearButtonMode = UITextFieldViewModeWhileEditing;
     tf.keyboardType = kbType;
-    tf.returnKeyType = UIReturnKeyDone;
+    tf.returnKeyType = UIReturnKeyNext;
     tf.delegate = self;
 
     [row addSubview:lbl];
@@ -152,13 +158,16 @@
     UILabel *lbl = [[UILabel alloc] init];
     lbl.translatesAutoresizingMaskIntoConstraints = NO;
     lbl.text = caption;
-    lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    lbl.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    lbl.adjustsFontForContentSizeCategory = YES;
+    lbl.numberOfLines = 0;
     lbl.textColor = [UIColor secondaryLabelColor];
 
     UITextField *tf = [[UITextField alloc] init];
     tf.translatesAutoresizingMaskIntoConstraints = NO;
     tf.placeholder = placeholder;
-    tf.font = [UIFont systemFontOfSize:16];
+    tf.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    tf.adjustsFontForContentSizeCategory = YES;
     tf.textColor = [UIColor labelColor];
     tf.keyboardType = UIKeyboardTypeNumberPad;
     tf.accessibilityLabel = caption;
@@ -233,15 +242,17 @@
         [self.artworkImageView.bottomAnchor constraintEqualToAnchor:artPreviewBox.bottomAnchor],
         [self.artworkImageView.leadingAnchor constraintEqualToAnchor:artPreviewBox.leadingAnchor],
         [self.artworkImageView.trailingAnchor constraintEqualToAnchor:artPreviewBox.trailingAnchor],
-        [artPreviewBox.widthAnchor constraintEqualToConstant:136.0],
-        [artPreviewBox.heightAnchor constraintEqualToConstant:136.0]
+        [artPreviewBox.widthAnchor constraintEqualToConstant:104.0],
+        [artPreviewBox.heightAnchor constraintEqualToAnchor:artPreviewBox.widthAnchor]
     ]];
     UITapGestureRecognizer *artTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onTapArtwork:)];
     [artPreviewBox addGestureRecognizer:artTap];
     artPreviewBox.userInteractionEnabled = YES;
 
     UIButtonConfiguration *pickCfg = [UIButtonConfiguration tintedButtonConfiguration];
-    pickCfg.title = @"アートワークを選択";
+    pickCfg.title = @"画像を選ぶ";
+    pickCfg.image = [UIImage systemImageNamed:@"photo"];
+    pickCfg.imagePadding = 6;
     pickCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
     self.artworkButton = [UIButton buttonWithConfiguration:pickCfg primaryAction:nil];
     [self.artworkButton addTarget:self action:@selector(onTapArtwork:) forControlEvents:UIControlEventTouchUpInside];
@@ -252,13 +263,21 @@
     self.removeArtworkButton = [UIButton buttonWithConfiguration:remCfg primaryAction:nil];
     [self.removeArtworkButton addTarget:self action:@selector(onTapRemoveArtwork:) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *artStack = [[UIStackView alloc] initWithArrangedSubviews:@[
-        artPreviewBox, self.artworkButton, self.removeArtworkButton
-    ]];
+    UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[self.artworkButton, self.removeArtworkButton]];
+    actions.axis = UILayoutConstraintAxisVertical;
+    actions.spacing = 6;
+    if (!self.batchEditing) {
+        self.previewButton = [UIButton buttonWithConfiguration:[UIButtonConfiguration tintedButtonConfiguration] primaryAction:nil];
+        [self.previewButton addTarget:self action:@selector(togglePreview) forControlEvents:UIControlEventTouchUpInside];
+        [self updatePreviewButton];
+        [actions insertArrangedSubview:self.previewButton atIndex:0];
+    }
+    UIStackView *artStack = [[UIStackView alloc] initWithArrangedSubviews:@[artPreviewBox, actions]];
     artStack.translatesAutoresizingMaskIntoConstraints = NO;
-    artStack.axis = UILayoutConstraintAxisVertical;
+    artStack.axis = UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory)
+        ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
     artStack.alignment = UIStackViewAlignmentCenter;
-    artStack.spacing = 10.0;
+    artStack.spacing = 16;
     [artCard addSubview:artStack];
     [NSLayoutConstraint activateConstraints:@[
         [artStack.topAnchor constraintEqualToAnchor:artCard.topAnchor constant:16.0],
@@ -378,7 +397,7 @@
 }
 
 - (NSString *)removeArtworkTitle {
-    return self.batchEditing ? @"画像の選択を取り消す" : @"アートワークを削除";
+    return self.batchEditing ? @"選択を取り消す" : @"画像を削除";
 }
 
 - (void)refreshArtworkPreview {
@@ -393,8 +412,56 @@
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    NSArray *fields = @[self.titleField ?: NSNull.null, self.artistField, self.albumField, self.albumArtistField,
+                        self.genreField, self.composerField, self.yearField];
+    NSUInteger current = [fields indexOfObject:textField];
+    if (current != NSNotFound && current + 1 < fields.count) {
+        [fields[current + 1] becomeFirstResponder];
+        return YES;
+    }
     [textField resignFirstResponder];
     return YES;
+}
+
+- (void)textFieldDidBeginEditing:(UITextField *)textField {
+    CGRect rect = [textField convertRect:textField.bounds toView:self.scrollView];
+    [self.scrollView scrollRectToVisible:CGRectInset(rect, 0, -36) animated:YES];
+}
+
+- (void)updatePreviewButton {
+    UIButtonConfiguration *config = self.previewButton.configuration;
+    config.image = [UIImage systemImageNamed:self.player.playing ? @"pause.fill" : @"play.fill"];
+    config.title = self.player.playing ? @"一時停止" : @"試聴";
+    config.imagePadding = 6;
+    self.previewButton.configuration = config;
+}
+
+- (void)togglePreview {
+    if (self.player.playing) {
+        [self.player pause];
+    } else {
+        if (!self.player && self.tracks.firstObject.sourcePath.length) {
+            NSURL *url = [NSURL fileURLWithPath:self.tracks.firstObject.sourcePath];
+            self.player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:nil];
+            self.player.delegate = self;
+        }
+        if (![self.player play]) {
+            [MIIslandToast showType:MIIslandToastTypeError title:@"再生できませんでした" message:@"この音声は試聴できません。"];
+        }
+    }
+    [self updatePreviewButton];
+}
+
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
+    (void)flag;
+    player.currentTime = 0;
+    [self updatePreviewButton];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.player pause];
+    if (self.previewButton) [self updatePreviewButton];
 }
 
 #pragma mark - Actions

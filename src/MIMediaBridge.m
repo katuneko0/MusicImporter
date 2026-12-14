@@ -7,8 +7,10 @@
  */
 
 #import "MIMediaBridge.h"
+#if !MI_FILES_ONLY
 #import "Hotd0gShim.h"
 #import "MIDBCore.h"
+#endif
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #include <errno.h>
@@ -17,14 +19,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if !MI_FILES_ONLY
 NSString *const kMIMediaRootPath = @"/private/var/mobile/Media";
 NSString *const kMIiTunesControlPath = @"/private/var/mobile/Media/iTunes_Control";
 NSString *const kMIExpectedDBPath = @"/private/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb";
 
-static NSString *const kMIBridgeErrorDomain = @"com.katuneko.musicimporter.bridge";
-
 static NSString *const kMISiriGuidanceMessage =
     @"設定でSiriをオンにしてからもう一度お試しください。\n改善しない場合は、しばらく待ってから再度お試しください。";
+#endif
+
+static NSString *const kMIBridgeErrorDomain = @"com.katuneko.musicimporter.bridge";
 
 static NSError *MIBridgeError(NSInteger code, NSString *msg) {
     return [NSError errorWithDomain:kMIBridgeErrorDomain
@@ -39,12 +43,17 @@ static NSError *MIBridgeError(NSInteger code, NSString *msg) {
     return paths.firstObject ?: NSTemporaryDirectory();
 }
 
-+ (NSString *)backupsDirectory {
-    return [[self documentsDirectory] stringByAppendingPathComponent:@"Backups"];
++ (NSString *)stagingDirectory {
+#if MI_FILES_ONLY
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"PendingAudio"];
+#else
+    return [[self documentsDirectory] stringByAppendingPathComponent:@"Staging"];
+#endif
 }
 
-+ (NSString *)stagingDirectory {
-    return [[self documentsDirectory] stringByAppendingPathComponent:@"Staging"];
+#if !MI_FILES_ONLY
++ (NSString *)backupsDirectory {
+    return [[self documentsDirectory] stringByAppendingPathComponent:@"Backups"];
 }
 
 + (void)configureShimLoggingWithLogger:(MILogger *)logger {
@@ -212,6 +221,7 @@ static NSError *MIBridgeError(NSInteger code, NSString *msg) {
     }
     return kMIMediaRootPath;
 }
+#endif
 
 + (NSInteger)extractFourDigitYearFromMetadataItem:(AVMetadataItem *)item {
     if (item.dateValue) {
@@ -445,6 +455,18 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
                 if (completion) completion(nil, warning, error);
                 return;
             }
+            // Fragmented M4A can report twice the playable duration in the container.
+            // Keep normal encoder padding and edit lists, but discard long empty tails.
+            double playableDuration = durationSec;
+            if ([ext isEqualToString:@"m4a"] && audioTrack.canProvideSampleCursors) {
+                AVSampleCursor *last = [audioTrack makeSampleCursorAtLastSampleInDecodeOrder];
+                if (last) {
+                    double end = CMTimeGetSeconds(CMTimeAdd(last.presentationTimeStamp, last.currentSampleDuration));
+                    if (isfinite(end) && end > 0 && (durationSec == 0 || durationSec - end > 1.0)) {
+                        playableDuration = end;
+                    }
+                }
+            }
             double bitRate = MAX(0.0, audioTrack.estimatedDataRate);
             double sampleRate = 0.0;
             for (id descObj in audioTrack.formatDescriptions) {
@@ -455,8 +477,8 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
                     break;
                 }
             }
-            if (bitRate <= 0.0 && durationSec > 0.0 && fileSize > 0) {
-                bitRate = ((double)fileSize * 8.0) / durationSec;
+            if ((bitRate <= 0.0 || playableDuration != durationSec) && playableDuration > 0.0 && fileSize > 0) {
+                bitRate = ((double)fileSize * 8.0) / playableDuration;
             }
 
             MITrackMetadata *meta = [[MITrackMetadata alloc] init];
@@ -466,7 +488,7 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
             meta.albumArtist = albumArtist;
             meta.genre = genre;
             meta.composer = composer;
-            meta.durationSeconds = durationSec;
+            meta.durationSeconds = playableDuration;
             meta.trackNumber = trackNum;
             meta.trackCount = trackTotal;
             meta.discNumber = discNum;
@@ -483,6 +505,7 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
     }];
 }
 
+#if !MI_FILES_ONLY
 + (NSDictionary *)executeBatchImportWithTracks:(NSArray<MITrackMetadata *> *)tracks
                                         logger:(MILogger *)logger
                                       progress:(void (^)(NSUInteger, NSUInteger, MITrackMetadata *))progress {
@@ -857,5 +880,6 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
                               outAddedCount:outAddedCount
                                       error:error];
 }
+#endif
 
 @end

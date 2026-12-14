@@ -6,12 +6,17 @@
 
 #import "ViewController.h"
 #import "MITypes.h"
-#import "MILogger.h"
 #import "MIMediaBridge.h"
 #import "MITrackEditorViewController.h"
+#if MI_FILES_ONLY
+#import "MIAudioExporter.h"
+#import "MIFileHistoryViewController.h"
+#else
+#import "MILogger.h"
 #import "MIHistoryViewController.h"
 #import "MIAboutViewController.h"
 #import "MISigningDetector.h"
+#endif
 #import "MIIslandToast.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #if MI_YOUTUBE_AUDIO
@@ -36,14 +41,15 @@
 
         UIView *thumbBox = [[UIView alloc] init];
         thumbBox.translatesAutoresizingMaskIntoConstraints = NO;
-        thumbBox.backgroundColor = [UIColor tertiarySystemFillColor];
-        thumbBox.layer.cornerRadius = 8.0;
+        thumbBox.backgroundColor = [UIColor.systemIndigoColor colorWithAlphaComponent:0.10];
+        thumbBox.layer.cornerRadius = 12.0;
+        thumbBox.layer.cornerCurve = kCACornerCurveContinuous;
         thumbBox.clipsToBounds = YES;
 
         UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium];
         _placeholderIcon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"music.note" withConfiguration:symCfg]];
         _placeholderIcon.translatesAutoresizingMaskIntoConstraints = NO;
-        _placeholderIcon.tintColor = [UIColor secondaryLabelColor];
+        _placeholderIcon.tintColor = UIColor.systemIndigoColor;
 
         _artworkView = [[UIImageView alloc] init];
         _artworkView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -54,18 +60,20 @@
         [thumbBox addSubview:_artworkView];
 
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+        _titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+        _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.textColor = [UIColor labelColor];
-        _titleLabel.numberOfLines = 1;
+        _titleLabel.numberOfLines = 2;
 
         _subtitleLabel = [[UILabel alloc] init];
-        _subtitleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightRegular];
+        _subtitleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        _subtitleLabel.adjustsFontForContentSizeCategory = YES;
         _subtitleLabel.textColor = [UIColor secondaryLabelColor];
         _subtitleLabel.numberOfLines = 1;
 
         _detailLabel = [[UILabel alloc] init];
         _detailLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
-        _detailLabel.textColor = [UIColor tertiaryLabelColor];
+        _detailLabel.textColor = [UIColor secondaryLabelColor];
         _detailLabel.numberOfLines = 1;
 
         UIStackView *textStack = [[UIStackView alloc] initWithArrangedSubviews:@[
@@ -73,7 +81,7 @@
         ]];
         textStack.translatesAutoresizingMaskIntoConstraints = NO;
         textStack.axis = UILayoutConstraintAxisVertical;
-        textStack.spacing = 2.0;
+        textStack.spacing = 4.0;
 
         [self.contentView addSubview:thumbBox];
         [self.contentView addSubview:textStack];
@@ -81,8 +89,9 @@
         [NSLayoutConstraint activateConstraints:@[
             [thumbBox.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:14.0],
             [thumbBox.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [thumbBox.widthAnchor constraintEqualToConstant:52.0],
-            [thumbBox.heightAnchor constraintEqualToConstant:52.0],
+            [thumbBox.widthAnchor constraintEqualToConstant:58.0],
+            [thumbBox.heightAnchor constraintEqualToConstant:58.0],
+            [thumbBox.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:6.0],
 
             [_placeholderIcon.centerXAnchor constraintEqualToAnchor:thumbBox.centerXAnchor],
             [_placeholderIcon.centerYAnchor constraintEqualToAnchor:thumbBox.centerYAnchor],
@@ -91,8 +100,9 @@
             [_artworkView.leadingAnchor constraintEqualToAnchor:thumbBox.leadingAnchor],
             [_artworkView.trailingAnchor constraintEqualToAnchor:thumbBox.trailingAnchor],
 
-            [textStack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:10.0],
-            [textStack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-10.0],
+            [textStack.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [textStack.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:12.0],
+            [textStack.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-12.0],
             [textStack.leadingAnchor constraintEqualToAnchor:thumbBox.trailingAnchor constant:12.0],
             [textStack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-8.0]
         ]];
@@ -106,9 +116,11 @@
     self.placeholderIcon.hidden = (art != nil);
 
     self.titleLabel.text = track.title.length ? track.title : @"無題";
-    NSString *artist = track.artist.length ? track.artist : @"不明なアーティスト";
-    NSString *album = track.album.length ? track.album : @"不明なアルバム";
-    self.subtitleLabel.text = [NSString stringWithFormat:@"%@  •  %@", artist, album];
+    NSMutableArray *tags = [NSMutableArray array];
+    if (track.artist.length) [tags addObject:track.artist];
+    if (track.album.length) [tags addObject:track.album];
+    self.subtitleLabel.text = [tags componentsJoinedByString:@"  ·  "];
+    self.subtitleLabel.hidden = !tags.count;
 
     NSString *durStr = @"--:--";
     if (track.durationSeconds > 0.0) {
@@ -116,19 +128,22 @@
         durStr = [NSString stringWithFormat:@"%ld:%02ld", (long)(totalSec / 60), (long)(totalSec % 60)];
     }
     NSString *ext = track.sourcePath.pathExtension.uppercaseString;
-    self.detailLabel.text = ext.length
-        ? [NSString stringWithFormat:@"%@  •  %@", durStr, ext]
-        : durStr;
+    NSString *size = [NSByteCountFormatter stringFromByteCount:track.fileSize countStyle:NSByteCountFormatterCountStyleFile];
+    self.detailLabel.text = [NSString stringWithFormat:@"%@  ·  %@  ·  %@", durStr, ext, size];
 }
 
 @end
 
 @interface ViewController () <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate>
-@property (nonatomic, strong) MILogger *logger;
 @property (nonatomic, strong) dispatch_queue_t workQueue;
 @property (nonatomic, strong) NSMutableArray<MITrackMetadata *> *queuedTracks;
+#if MI_FILES_ONLY
+@property (nonatomic, weak) UIDocumentPickerViewController *exportPicker;
+#else
+@property (nonatomic, strong) MILogger *logger;
 @property (nonatomic, strong) MISigningInfo *signingInfo;
 @property (nonatomic, assign) BOOL didCheckSigningAlert;
+#endif
 
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UIView *emptyStateView;
@@ -163,14 +178,15 @@
     self.queuedTracks = [NSMutableArray array];
     self.workQueue = dispatch_queue_create("com.katuneko.musicimporter.worker", DISPATCH_QUEUE_SERIAL);
 
+    // Clear leftover staging files from previous app sessions
+    [[NSFileManager defaultManager] removeItemAtPath:[MIMediaBridge stagingDirectory] error:nil];
+
+#if !MI_FILES_ONLY
     NSString *logPath = [[MIMediaBridge documentsDirectory] stringByAppendingPathComponent:@"import-log.txt"];
     self.logger = [[MILogger alloc] initWithLogFilePath:logPath];
     [MIMediaBridge configureShimLoggingWithLogger:self.logger];
     [MIMediaBridge logIdentityAndAttributionWithLogger:self.logger];
     self.signingInfo = [MISigningDetector detectCurrentAppSigningWithLogger:self.logger];
-
-    // Clear leftover staging files from previous app sessions
-    [[NSFileManager defaultManager] removeItemAtPath:[MIMediaBridge stagingDirectory] error:nil];
 
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"情報"
                                                                              style:UIBarButtonItemStylePlain
@@ -180,18 +196,21 @@
                                                                               style:UIBarButtonItemStylePlain
                                                                              target:self
                                                                              action:@selector(onTapHistory:)];
+#endif
 #if MI_YOUTUBE_AUDIO
     self.linkButton = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"link"]
                                                        style:UIBarButtonItemStylePlain
                                                       target:self action:@selector(onTapYouTube)];
     self.linkButton.accessibilityLabel = @"YouTube リンクから追加";
-    self.navigationItem.rightBarButtonItems = @[self.navigationItem.rightBarButtonItem, self.linkButton];
+    UIBarButtonItem *history = self.navigationItem.rightBarButtonItem;
+    self.navigationItem.rightBarButtonItems = history ? @[history, self.linkButton] : @[self.linkButton];
 #endif
 
     [self buildUI];
     [self refreshUIState];
 }
 
+#if !MI_FILES_ONLY
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     if (!self.didCheckSigningAlert) {
@@ -202,6 +221,8 @@
         }
     }
 }
+
+#endif
 
 - (void)buildUI {
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
@@ -228,7 +249,9 @@
     [self.bottomBarView addSubview:topLine];
 
     UIButtonConfiguration *addCfg = [UIButtonConfiguration tintedButtonConfiguration];
-    addCfg.title = @"曲ファイルを選ぶ";
+    addCfg.title = @"ファイル追加";
+    addCfg.image = [UIImage systemImageNamed:@"folder.badge.plus"];
+    addCfg.imagePadding = 6;
     addCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
     addCfg.contentInsets = NSDirectionalEdgeInsetsMake(12, 12, 12, 12);
     self.bottomPickButton = [UIButton buttonWithConfiguration:addCfg primaryAction:nil];
@@ -237,7 +260,13 @@
     [self.bottomPickButton addTarget:self action:@selector(onTapPickFiles:) forControlEvents:UIControlEventTouchUpInside];
 
     UIButtonConfiguration *impCfg = [UIButtonConfiguration filledButtonConfiguration];
+#if MI_FILES_ONLY
+    impCfg.title = @"ファイルに保存";
+    impCfg.image = [UIImage systemImageNamed:@"square.and.arrow.down"];
+    impCfg.imagePadding = 6;
+#else
     impCfg.title = @"すべてインポート";
+#endif
     impCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
     impCfg.contentInsets = NSDirectionalEdgeInsetsMake(12, 12, 12, 12);
     self.importAllButton = [UIButton buttonWithConfiguration:impCfg primaryAction:nil];
@@ -248,11 +277,13 @@
     self.selectionButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.selectionButton addTarget:self action:@selector(onTapSelection) forControlEvents:UIControlEventTouchUpInside];
 
-    UIButtonConfiguration *cancelCfg = [addCfg copy];
+    UIButtonConfiguration *cancelCfg = [UIButtonConfiguration tintedButtonConfiguration];
     cancelCfg.title = @"キャンセル";
     self.cancelSelectionButton = [UIButton buttonWithConfiguration:cancelCfg primaryAction:nil];
     [self.cancelSelectionButton addTarget:self action:@selector(endSelection) forControlEvents:UIControlEventTouchUpInside];
-    self.editSelectionButton = [UIButton buttonWithConfiguration:[impCfg copy] primaryAction:nil];
+    UIButtonConfiguration *editCfg = [impCfg copy];
+    editCfg.image = [UIImage systemImageNamed:@"pencil"];
+    self.editSelectionButton = [UIButton buttonWithConfiguration:editCfg primaryAction:nil];
     [self.editSelectionButton addTarget:self action:@selector(editSelection) forControlEvents:UIControlEventTouchUpInside];
 
     UIStackView *barStack = [[UIStackView alloc] initWithArrangedSubviews:@[
@@ -266,53 +297,82 @@
     [self.view addSubview:self.bottomBarView];
 
     // Empty State View
-    self.emptyStateView = [[UIView alloc] init];
+    UIScrollView *emptyScroll = [UIScrollView new];
+    emptyScroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.emptyStateView = emptyScroll;
     self.emptyStateView.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIImageSymbolConfiguration *heroCfg = [UIImageSymbolConfiguration configurationWithPointSize:54 weight:UIImageSymbolWeightMedium];
-    UIImageView *heroIcon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"music.note.list" withConfiguration:heroCfg]];
-    heroIcon.tintColor = [UIColor systemIndigoColor];
+    UIImageView *heroIcon = [[UIImageView alloc] initWithImage:[UIImage imageNamed:@"Icon60x60"]];
+    heroIcon.layer.cornerRadius = 22;
+    heroIcon.layer.cornerCurve = kCACornerCurveContinuous;
+    heroIcon.clipsToBounds = YES;
+    [heroIcon.widthAnchor constraintEqualToConstant:96].active = YES;
+    [heroIcon.heightAnchor constraintEqualToAnchor:heroIcon.widthAnchor].active = YES;
     heroIcon.contentMode = UIViewContentModeScaleAspectFit;
 
     UILabel *emptyTitle = [[UILabel alloc] init];
-    emptyTitle.text = @"取り込む曲を選びましょう";
-    emptyTitle.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    emptyTitle.text = @"曲を追加";
+    emptyTitle.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle1];
+    emptyTitle.adjustsFontForContentSizeCategory = YES;
     emptyTitle.textColor = [UIColor labelColor];
     emptyTitle.textAlignment = NSTextAlignmentCenter;
 
     UILabel *emptySub = [[UILabel alloc] init];
+#if MI_FILES_ONLY
+    emptySub.text = @"曲名やアートワークを編集して\nM4A でまとめて保存できます。";
+#else
     emptySub.text = @".mp3 / .m4a / .aac ファイルを複数選択して、\nタグやアートワークを編集してからまとめて追加できます。";
-    emptySub.font = [UIFont systemFontOfSize:14];
+#endif
+    emptySub.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCallout];
+    emptySub.adjustsFontForContentSizeCategory = YES;
     emptySub.textColor = [UIColor secondaryLabelColor];
     emptySub.textAlignment = NSTextAlignmentCenter;
     emptySub.numberOfLines = 0;
 
-    UIButtonConfiguration *heroBtnCfg = [UIButtonConfiguration filledButtonConfiguration];
+    UIButtonConfiguration *heroBtnCfg = [UIButtonConfiguration tintedButtonConfiguration];
     heroBtnCfg.title = @"曲ファイルを選ぶ";
+    heroBtnCfg.subtitle = @"MP3・M4A・AAC を複数選択";
+    heroBtnCfg.image = [UIImage systemImageNamed:@"folder.fill"];
+    heroBtnCfg.imagePadding = 14;
+    heroBtnCfg.titlePadding = 4;
+    heroBtnCfg.titleAlignment = UIButtonConfigurationTitleAlignmentLeading;
     heroBtnCfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
-    heroBtnCfg.contentInsets = NSDirectionalEdgeInsetsMake(14, 28, 14, 28);
+    heroBtnCfg.contentInsets = NSDirectionalEdgeInsetsMake(16, 18, 16, 18);
     UIButton *heroPickBtn = [UIButton buttonWithConfiguration:heroBtnCfg primaryAction:nil];
+    heroPickBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
     [heroPickBtn addTarget:self action:@selector(onTapPickFiles:) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *emptyStack = [[UIStackView alloc] initWithArrangedSubviews:@[
-        heroIcon, emptyTitle, emptySub, heroPickBtn
-    ]];
+    UIStackView *emptyStack = [[UIStackView alloc] initWithArrangedSubviews:@[heroIcon, emptyTitle, emptySub]];
 #if MI_YOUTUBE_AUDIO
-    UIButtonConfiguration *linkConfig = [UIButtonConfiguration tintedButtonConfiguration];
+    UIButtonConfiguration *linkConfig = [UIButtonConfiguration filledButtonConfiguration];
     linkConfig.title = @"YouTube リンクから追加";
-    linkConfig.image = [UIImage systemImageNamed:@"link"];
-    linkConfig.imagePadding = 6.0;
+    linkConfig.subtitle = @"音声・曲名・画像を自動取得";
+    linkConfig.image = [UIImage systemImageNamed:@"play.rectangle.fill"];
+    linkConfig.imagePadding = 14;
+    linkConfig.titlePadding = 4;
+    linkConfig.titleAlignment = UIButtonConfigurationTitleAlignmentLeading;
+    linkConfig.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+    linkConfig.contentInsets = heroBtnCfg.contentInsets;
     UIButton *link = [UIButton buttonWithConfiguration:linkConfig primaryAction:nil];
+    link.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
     [link addTarget:self action:@selector(onTapYouTube) forControlEvents:UIControlEventTouchUpInside];
     [emptyStack addArrangedSubview:link];
+    [link.widthAnchor constraintEqualToAnchor:emptyStack.widthAnchor].active = YES;
 #endif
+    [emptyStack addArrangedSubview:heroPickBtn];
+    [heroPickBtn.widthAnchor constraintEqualToAnchor:emptyStack.widthAnchor].active = YES;
     emptyStack.translatesAutoresizingMaskIntoConstraints = NO;
     emptyStack.axis = UILayoutConstraintAxisVertical;
     emptyStack.alignment = UIStackViewAlignmentCenter;
     emptyStack.spacing = 14.0;
-    [emptyStack setCustomSpacing:22.0 afterView:emptySub];
+    [emptyStack setCustomSpacing:6.0 afterView:emptyTitle];
+    [emptyStack setCustomSpacing:28.0 afterView:emptySub];
     [self.emptyStateView addSubview:emptyStack];
     [self.view addSubview:self.emptyStateView];
+    NSLayoutConstraint *center = [emptyStack.centerYAnchor constraintEqualToAnchor:emptyScroll.frameLayoutGuide.centerYAnchor];
+    center.priority = UILayoutPriorityDefaultHigh;
+    NSLayoutConstraint *width = [emptyStack.widthAnchor constraintEqualToConstant:440];
+    width.priority = UILayoutPriorityDefaultHigh;
 
     // Progress Overlay
     self.progressOverlay = [[UIView alloc] init];
@@ -397,10 +457,12 @@
         [self.emptyStateView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
         [self.emptyStateView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
 
-        [emptyStack.centerXAnchor constraintEqualToAnchor:self.emptyStateView.centerXAnchor],
-        [emptyStack.centerYAnchor constraintEqualToAnchor:self.emptyStateView.centerYAnchor],
-        [emptyStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.emptyStateView.leadingAnchor constant:28.0],
-        [emptyStack.trailingAnchor constraintLessThanOrEqualToAnchor:self.emptyStateView.trailingAnchor constant:-28.0],
+        center, width,
+        [emptyScroll.contentLayoutGuide.widthAnchor constraintEqualToAnchor:emptyScroll.frameLayoutGuide.widthAnchor],
+        [emptyStack.centerXAnchor constraintEqualToAnchor:emptyScroll.contentLayoutGuide.centerXAnchor],
+        [emptyStack.topAnchor constraintGreaterThanOrEqualToAnchor:emptyScroll.contentLayoutGuide.topAnchor constant:24],
+        [emptyStack.bottomAnchor constraintEqualToAnchor:emptyScroll.contentLayoutGuide.bottomAnchor constant:-24],
+        [emptyStack.widthAnchor constraintLessThanOrEqualToAnchor:emptyScroll.frameLayoutGuide.widthAnchor constant:-40],
 
         [self.progressOverlay.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [self.progressOverlay.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
@@ -485,6 +547,7 @@
     MITrackEditorViewController *editor = [[MITrackEditorViewController alloc] initWithTracks:tracks onSave:^{
         [weakSelf endSelection];
     }];
+    editor.hidesBottomBarWhenPushed = YES;
     [self.navigationController pushViewController:editor animated:YES];
 }
 
@@ -504,6 +567,7 @@
     }
     [self.progressSpinner startAnimating];
     self.progressOverlay.hidden = NO;
+    self.tabBarController.tabBar.userInteractionEnabled = NO;
 #if MI_YOUTUBE_AUDIO
     self.linkButton.enabled = NO;
     self.cancelDownloadButton.hidden = self.download == nil;
@@ -513,6 +577,7 @@
 - (void)hideProgressOverlay {
     [self.progressSpinner stopAnimating];
     self.progressOverlay.hidden = YES;
+    self.tabBarController.tabBar.userInteractionEnabled = YES;
 #if MI_YOUTUBE_AUDIO
     self.linkButton.enabled = !self.selectingTracks;
     self.cancelDownloadButton.hidden = YES;
@@ -527,6 +592,7 @@
     [self presentViewController:ac animated:YES completion:nil];
 }
 
+#if !MI_FILES_ONLY
 #pragma mark - Navigation Actions
 
 - (void)onTapAbout:(id)sender {
@@ -543,6 +609,8 @@
                                                                       signingInfo:self.signingInfo];
     [self.navigationController pushViewController:vc animated:YES];
 }
+
+#endif
 
 #if MI_YOUTUBE_AUDIO
 #pragma mark - YouTube audio
@@ -646,6 +714,20 @@
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+#if MI_FILES_ONLY
+    if (controller == self.exportPicker) {
+        [self clearExports];
+        if (!urls.count) return;
+        NSError *error = nil;
+        if (![MIFileHistoryViewController recordSavedTracks:self.queuedTracks error:&error]) {
+            [MIIslandToast showType:MIIslandToastTypeWarning title:@"保存しましたが履歴を記録できませんでした"
+                            message:error.localizedDescription];
+        } else {
+            [MIIslandToast showType:MIIslandToastTypeSuccess title:@"保存しました" message:@"「履歴」で確認できます。"];
+        }
+        return;
+    }
+#endif
     (void)controller;
     if (!urls.count) return;
 
@@ -702,6 +784,64 @@
     });
 }
 
+#if MI_FILES_ONLY
+#pragma mark - Export to Files
+
+- (NSURL *)exportDirectory {
+    NSURL *staging = [NSURL fileURLWithPath:[MIMediaBridge stagingDirectory] isDirectory:YES];
+    return [staging URLByAppendingPathComponent:@"Exports" isDirectory:YES];
+}
+
+- (void)clearExports {
+    [NSFileManager.defaultManager removeItemAtURL:self.exportDirectory error:nil];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    (void)controller;
+    [self clearExports];
+}
+
+- (void)onTapImportAll:(id)sender {
+    (void)sender;
+    if (!self.queuedTracks.count || !self.progressOverlay.hidden) return;
+    [self clearExports];
+    [self exportTracks:self.queuedTracks.copy files:[NSMutableArray array]];
+}
+
+- (void)exportTracks:(NSArray<MITrackMetadata *> *)tracks files:(NSMutableArray<NSURL *> *)files {
+    if (files.count == tracks.count) {
+        [self hideProgressOverlay];
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+            initForExportingURLs:files asCopy:YES];
+        self.exportPicker = picker;
+        picker.delegate = self;
+        picker.popoverPresentationController.sourceView = self.importAllButton;
+        picker.popoverPresentationController.sourceRect = self.importAllButton.bounds;
+        [self presentViewController:picker animated:YES completion:nil];
+        return;
+    }
+    MITrackMetadata *track = tracks[files.count];
+    NSString *count = [NSString stringWithFormat:@"%lu / %lu", (unsigned long)files.count + 1, (unsigned long)tracks.count];
+    [self showProgressWithHeader:@"M4A に書き出し中" count:count title:track.title
+                        fraction:(float)files.count / (float)tracks.count];
+    NSURL *directory = self.exportDirectory;
+    dispatch_async(self.workQueue, ^{
+        [MIAudioExporter exportTrack:track directory:directory completion:^(NSURL *url, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!url) {
+                    [self clearExports];
+                    [self hideProgressOverlay];
+                    [self showAlertTitle:@"書き出しに失敗しました"
+                                 message:[NSString stringWithFormat:@"%@\n%@", track.title, error.localizedDescription]];
+                    return;
+                }
+                [files addObject:url];
+                [self exportTracks:tracks files:files];
+            });
+        }];
+    });
+}
+#else
 #pragma mark - Batch Import
 
 - (void)onTapImportAll:(id)sender {
@@ -802,6 +942,8 @@
     });
 }
 
+#endif
+
 #pragma mark - UITableViewDataSource & Delegate
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -815,7 +957,11 @@
     (void)section;
     if (!self.queuedTracks.count) return nil;
     UILabel *label = [[UILabel alloc] init];
-    label.text = [NSString stringWithFormat:@"取り込みリスト（%lu曲）", (unsigned long)self.queuedTracks.count];
+    double total = 0;
+    for (MITrackMetadata *track in self.queuedTracks) total += track.durationSeconds;
+    NSInteger seconds = (NSInteger)llround(total);
+    label.text = [NSString stringWithFormat:@"%lu曲  ·  %ld分%02ld秒", (unsigned long)self.queuedTracks.count,
+                  (long)(seconds / 60), (long)(seconds % 60)];
     label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
     label.textColor = [UIColor secondaryLabelColor];
     label.adjustsFontForContentSizeCategory = YES;
@@ -848,6 +994,7 @@
         (void)updatedTrack;
         [weakSelf.tableView reloadData];
     }];
+    editor.hidesBottomBarWhenPushed = YES;
     [self.navigationController pushViewController:editor animated:YES];
 }
 
