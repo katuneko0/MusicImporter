@@ -42,6 +42,15 @@ SRCS=(
 )
 
 OBJS=()
+YOUTUBE="$PROJ/packages/YouTubeAudio.zip"
+if [[ -f "$YOUTUBE" ]]; then
+  mkdir -p "$B/youtube"
+  unzip -q "$YOUTUBE" -d "$B/youtube"
+  COMMON_CFLAGS+=(-I"$B/youtube" -DMI_YOUTUBE_AUDIO=1)
+  OBJS+=("$B/youtube/YouTubeKit.o" -L"$SDK/usr/lib/swift" -Wl,-rpath,/usr/lib/swift)
+else
+  echo "Building without YouTube audio (see build-youtube.sh)"
+fi
 for src in "${SRCS[@]}"; do
   base="$(basename "$src" .m)"
   echo "[compile] $base.m"
@@ -72,6 +81,9 @@ rm -rf "$B/ipa" && mkdir -p "$B/ipa/Payload/MusicImporter.app"
 cp "$B/MusicImporter" "$B/ipa/Payload/MusicImporter.app/MusicImporter"
 cp "$PROJ/Resources/Info.plist" "$B/ipa/Payload/MusicImporter.app/Info.plist"
 cp "$PROJ/LICENSE" "$B/ipa/Payload/MusicImporter.app/LICENSE"
+if [[ -d "$B/youtube" ]]; then
+  cp "$B/youtube/"*.js "$B/youtube/YouTubeKit-LICENSE" "$B/ipa/Payload/MusicImporter.app/"
+fi
 for icon in "$PROJ"/assets/Icon*.png; do
   cp "$icon" "$B/ipa/Payload/MusicImporter.app/"
 done
@@ -95,7 +107,7 @@ cp -R "$PROJ/tests" "$B/srczip/MusicImporter/"
 mkdir -p "$B/srczip/MusicImporter/vendor/hotd0g"
 (cd "$PROJ/vendor/hotd0g" && tar --exclude='.git' -cf - .) | (cd "$B/srczip/MusicImporter/vendor/hotd0g" && tar -xf -)
 
-for f in build.sh README.md LICENSE .gitignore; do
+for f in build.sh build-youtube.sh README.md LICENSE .gitignore; do
   if [ -f "$PROJ/$f" ]; then
     cp "$PROJ/$f" "$B/srczip/MusicImporter/"
   fi
@@ -105,6 +117,7 @@ find "$B/srczip" -type d -exec chmod g-s {} +
 find "$B/srczip" -type d -exec chmod 0755 {} +
 find "$B/srczip" -type f -exec chmod 0644 {} +
 chmod 0755 "$B/srczip/MusicImporter/build.sh"
+chmod 0755 "$B/srczip/MusicImporter/build-youtube.sh"
 chmod 0755 "$B/srczip/MusicImporter/tests/run_tests.sh"
 
 (cd "$B/srczip" && zip -qr "$PROJ/packages/MusicImporter-project.zip" MusicImporter)

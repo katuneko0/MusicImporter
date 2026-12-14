@@ -14,6 +14,9 @@
 #import "MISigningDetector.h"
 #import "MIIslandToast.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#if MI_YOUTUBE_AUDIO
+#import "MIYouTubeDownload.h"
+#endif
 
 @interface MIQueuedTrackCell : UITableViewCell
 @property (nonatomic, strong) UIImageView *artworkView;
@@ -124,7 +127,6 @@
 @property (nonatomic, strong) MILogger *logger;
 @property (nonatomic, strong) dispatch_queue_t workQueue;
 @property (nonatomic, strong) NSMutableArray<MITrackMetadata *> *queuedTracks;
-@property (nonatomic, assign) NSUInteger stagingBatchCounter;
 @property (nonatomic, strong) MISigningInfo *signingInfo;
 @property (nonatomic, assign) BOOL didCheckSigningAlert;
 
@@ -133,6 +135,15 @@
 @property (nonatomic, strong) UIView *bottomBarView;
 @property (nonatomic, strong) UIButton *bottomPickButton;
 @property (nonatomic, strong) UIButton *importAllButton;
+@property (nonatomic, strong) UIButton *selectionButton;
+@property (nonatomic, strong) UIButton *cancelSelectionButton;
+@property (nonatomic, strong) UIButton *editSelectionButton;
+@property (nonatomic, assign) BOOL selectingTracks;
+#if MI_YOUTUBE_AUDIO
+@property (nonatomic, strong) UIBarButtonItem *linkButton;
+@property (nonatomic, strong) UIButton *cancelDownloadButton;
+@property (nonatomic, strong) MIYouTubeDownload *download;
+#endif
 
 @property (nonatomic, strong) UIView *progressOverlay;
 @property (nonatomic, strong) UILabel *progressHeaderLabel;
@@ -169,6 +180,13 @@
                                                                               style:UIBarButtonItemStylePlain
                                                                              target:self
                                                                              action:@selector(onTapHistory:)];
+#if MI_YOUTUBE_AUDIO
+    self.linkButton = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"link"]
+                                                       style:UIBarButtonItemStylePlain
+                                                      target:self action:@selector(onTapYouTube)];
+    self.linkButton.accessibilityLabel = @"YouTube リンクから追加";
+    self.navigationItem.rightBarButtonItems = @[self.navigationItem.rightBarButtonItem, self.linkButton];
+#endif
 
     [self buildUI];
     [self refreshUIState];
@@ -193,6 +211,7 @@
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 72.0;
     [self.tableView registerClass:[MIQueuedTrackCell class] forCellReuseIdentifier:@"QueuedTrackCell"];
@@ -226,8 +245,18 @@
     self.importAllButton.titleLabel.minimumScaleFactor = 0.75;
     [self.importAllButton addTarget:self action:@selector(onTapImportAll:) forControlEvents:UIControlEventTouchUpInside];
 
+    self.selectionButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.selectionButton addTarget:self action:@selector(onTapSelection) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButtonConfiguration *cancelCfg = [addCfg copy];
+    cancelCfg.title = @"キャンセル";
+    self.cancelSelectionButton = [UIButton buttonWithConfiguration:cancelCfg primaryAction:nil];
+    [self.cancelSelectionButton addTarget:self action:@selector(endSelection) forControlEvents:UIControlEventTouchUpInside];
+    self.editSelectionButton = [UIButton buttonWithConfiguration:[impCfg copy] primaryAction:nil];
+    [self.editSelectionButton addTarget:self action:@selector(editSelection) forControlEvents:UIControlEventTouchUpInside];
+
     UIStackView *barStack = [[UIStackView alloc] initWithArrangedSubviews:@[
-        self.bottomPickButton, self.importAllButton
+        self.bottomPickButton, self.importAllButton, self.cancelSelectionButton, self.editSelectionButton
     ]];
     barStack.translatesAutoresizingMaskIntoConstraints = NO;
     barStack.axis = UILayoutConstraintAxisHorizontal;
@@ -268,6 +297,15 @@
     UIStackView *emptyStack = [[UIStackView alloc] initWithArrangedSubviews:@[
         heroIcon, emptyTitle, emptySub, heroPickBtn
     ]];
+#if MI_YOUTUBE_AUDIO
+    UIButtonConfiguration *linkConfig = [UIButtonConfiguration tintedButtonConfiguration];
+    linkConfig.title = @"YouTube リンクから追加";
+    linkConfig.image = [UIImage systemImageNamed:@"link"];
+    linkConfig.imagePadding = 6.0;
+    UIButton *link = [UIButton buttonWithConfiguration:linkConfig primaryAction:nil];
+    [link addTarget:self action:@selector(onTapYouTube) forControlEvents:UIControlEventTouchUpInside];
+    [emptyStack addArrangedSubview:link];
+#endif
     emptyStack.translatesAutoresizingMaskIntoConstraints = NO;
     emptyStack.axis = UILayoutConstraintAxisVertical;
     emptyStack.alignment = UIStackViewAlignmentCenter;
@@ -319,6 +357,13 @@
     UIStackView *pStack = [[UIStackView alloc] initWithArrangedSubviews:@[
         pHead, self.progressCountLabel, self.progressTitleLabel, self.progressBar, pNote
     ]];
+#if MI_YOUTUBE_AUDIO
+    self.cancelDownloadButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.cancelDownloadButton setTitle:@"キャンセル" forState:UIControlStateNormal];
+    [self.cancelDownloadButton addTarget:self action:@selector(cancelDownload) forControlEvents:UIControlEventTouchUpInside];
+    self.cancelDownloadButton.hidden = YES;
+    [pStack addArrangedSubview:self.cancelDownloadButton];
+#endif
     pStack.translatesAutoresizingMaskIntoConstraints = NO;
     pStack.axis = UILayoutConstraintAxisVertical;
     pStack.alignment = UIStackViewAlignmentCenter;
@@ -380,8 +425,70 @@
     self.tableView.hidden = !hasTracks;
     self.bottomBarView.hidden = !hasTracks;
     self.importAllButton.enabled = hasTracks;
+    [self updateSelectionControls];
     [self.tableView reloadData];
 }
+
+#pragma mark - Queue selection
+
+- (void)updateSelectionControls {
+    BOOL selecting = self.selectingTracks;
+#if MI_YOUTUBE_AUDIO
+    self.linkButton.enabled = !selecting && self.progressOverlay.hidden;
+#endif
+    NSUInteger count = self.tableView.indexPathsForSelectedRows.count;
+    self.bottomPickButton.hidden = selecting;
+    self.importAllButton.hidden = selecting;
+    self.cancelSelectionButton.hidden = !selecting;
+    self.editSelectionButton.hidden = !selecting;
+    self.editSelectionButton.enabled = count > 0;
+    UIButtonConfiguration *config = self.editSelectionButton.configuration;
+    config.title = [NSString stringWithFormat:@"%lu曲を編集", (unsigned long)count];
+    self.editSelectionButton.configuration = config;
+
+    self.selectionButton.hidden = self.queuedTracks.count < 2;
+    NSString *title = selecting ? (count == self.queuedTracks.count ? @"全解除" : @"全選択") : @"複数選択";
+    [self.selectionButton setTitle:title forState:UIControlStateNormal];
+}
+
+- (void)onTapSelection {
+    if (!self.selectingTracks) {
+        self.selectingTracks = YES;
+        [self.tableView setEditing:YES animated:YES];
+    } else if (self.tableView.indexPathsForSelectedRows.count == self.queuedTracks.count) {
+        for (NSIndexPath *path in self.tableView.indexPathsForSelectedRows) {
+            [self.tableView deselectRowAtIndexPath:path animated:NO];
+        }
+    } else {
+        for (NSUInteger i = 0; i < self.queuedTracks.count; i++) {
+            NSIndexPath *path = [NSIndexPath indexPathForRow:(NSInteger)i inSection:0];
+            [self.tableView selectRowAtIndexPath:path animated:NO scrollPosition:UITableViewScrollPositionNone];
+        }
+    }
+    [self updateSelectionControls];
+}
+
+- (void)endSelection {
+    self.selectingTracks = NO;
+    [self.tableView setEditing:NO animated:YES];
+    [self refreshUIState];
+}
+
+- (void)editSelection {
+    NSMutableIndexSet *indices = [NSMutableIndexSet indexSet];
+    for (NSIndexPath *path in self.tableView.indexPathsForSelectedRows) {
+        [indices addIndex:(NSUInteger)path.row];
+    }
+    if (!indices.count) return;
+    NSArray *tracks = [self.queuedTracks objectsAtIndexes:indices];
+    __weak typeof(self) weakSelf = self;
+    MITrackEditorViewController *editor = [[MITrackEditorViewController alloc] initWithTracks:tracks onSave:^{
+        [weakSelf endSelection];
+    }];
+    [self.navigationController pushViewController:editor animated:YES];
+}
+
+#pragma mark - Progress
 
 - (void)showProgressWithHeader:(NSString *)header
                          count:(NSString *)countText
@@ -397,11 +504,19 @@
     }
     [self.progressSpinner startAnimating];
     self.progressOverlay.hidden = NO;
+#if MI_YOUTUBE_AUDIO
+    self.linkButton.enabled = NO;
+    self.cancelDownloadButton.hidden = self.download == nil;
+#endif
 }
 
 - (void)hideProgressOverlay {
     [self.progressSpinner stopAnimating];
     self.progressOverlay.hidden = YES;
+#if MI_YOUTUBE_AUDIO
+    self.linkButton.enabled = !self.selectingTracks;
+    self.cancelDownloadButton.hidden = YES;
+#endif
 }
 
 - (void)showAlertTitle:(NSString *)title message:(NSString *)message {
@@ -429,6 +544,87 @@
     [self.navigationController pushViewController:vc animated:YES];
 }
 
+#if MI_YOUTUBE_AUDIO
+#pragma mark - YouTube audio
+
+- (void)onTapYouTube {
+    if (self.selectingTracks || !self.progressOverlay.hidden) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"YouTube リンクから追加"
+                                                                  message:@"動画の音声を取り込みリストに追加します。"
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"https://youtu.be/…";
+        field.keyboardType = UIKeyboardTypeURL;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    UITextField *field = alert.textFields.firstObject;
+    [alert addAction:[UIAlertAction actionWithTitle:@"キャンセル" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"追加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        (void)action;
+        [self startDownload:field.text ?: @""];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)cancelDownload {
+    [self.download cancel];
+    self.download = nil;
+    [self hideProgressOverlay];
+}
+
+- (void)startDownload:(NSString *)link {
+    MIYouTubeDownload *download = [[MIYouTubeDownload alloc] init];
+    self.download = download;
+    [self showProgressWithHeader:@"YouTube" count:@"" title:@"動画情報を取得中…" fraction:-1];
+    NSURL *directory = [NSURL fileURLWithPath:[MIMediaBridge stagingDirectory] isDirectory:YES];
+    __weak typeof(self) weakSelf = self;
+    __weak MIYouTubeDownload *current = download;
+    [download startWithLink:link directory:directory progress:^(NSString *title, float fraction) {
+        if (!current || weakSelf.download != current) return;
+        NSString *count = fraction < 0 ? @"" : [NSString stringWithFormat:@"%.0f%%", fraction * 100];
+        [weakSelf showProgressWithHeader:@"音声を取得中" count:count title:title fraction:fraction];
+    } completion:^(NSURL *url, NSString *title, NSData *artwork, NSString *message) {
+        if (!current || weakSelf.download != current) {
+            if (url) [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+            return;
+        }
+        if (!url) {
+            weakSelf.download = nil;
+            [weakSelf hideProgressOverlay];
+            [MIIslandToast showType:MIIslandToastTypeError title:@"追加できませんでした" message:message];
+            return;
+        }
+        [weakSelf finishDownload:current url:url title:title artwork:artwork];
+    }];
+}
+
+- (void)finishDownload:(MIYouTubeDownload *)download url:(NSURL *)url title:(NSString *)title artwork:(NSData *)artwork {
+    [self showProgressWithHeader:@"曲情報を解析中" count:@"" title:title fraction:1];
+    [MIMediaBridge readAudioMetadataAtURL:url completion:^(MITrackMetadata *track, NSString *warning, NSError *error) {
+        (void)warning;
+        if (track && !error) {
+            track.title = title;
+            track.artworkJPEGData = [MIMediaBridge normalizeArtworkImageData:artwork] ?: track.artworkJPEGData;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!track || error || self.download != download) {
+                [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+                if (self.download != download) return;
+                [MIIslandToast showType:MIIslandToastTypeError title:@"追加できませんでした" message:@"音声を読み込めませんでした。"];
+            } else {
+                [self.queuedTracks addObject:track];
+                [self refreshUIState];
+                [MIIslandToast showType:MIIslandToastTypeSuccess title:@"取り込みリストに追加しました" message:title];
+            }
+            self.download = nil;
+            [self hideProgressOverlay];
+        });
+    }];
+}
+#endif
+
 #pragma mark - Pick & Metadata Load
 
 - (void)onTapPickFiles:(id)sender {
@@ -453,80 +649,56 @@
     (void)controller;
     if (!urls.count) return;
 
-    self.stagingBatchCounter++;
-    NSString *batchDir = [[MIMediaBridge stagingDirectory]
-                          stringByAppendingPathComponent:[NSString stringWithFormat:@"batch-%lu-%lld",
-                                                          (unsigned long)self.stagingBatchCounter,
-                                                          (long long)[[NSDate date] timeIntervalSince1970]]];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSError *dirErr = nil;
-    if (![fm createDirectoryAtPath:batchDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
-        [MIIslandToast showType:MIIslandToastTypeError
-                          title:@"ファイルを読み込めませんでした"
-                        message:@"一時領域の作成に失敗しました。ストレージの空き容量をご確認ください。"];
+    [self loadPickedURLs:urls atIndex:0 loadedTracks:[NSMutableArray array]];
+}
+
+// Start the next copy only after AVFoundation has finished with the previous file.
+// The main queue owns the ordered results and all progress updates.
+- (void)loadPickedURLs:(NSArray<NSURL *> *)urls
+               atIndex:(NSUInteger)index
+          loadedTracks:(NSMutableArray<MITrackMetadata *> *)tracks {
+    if (index == urls.count) {
+        [self.queuedTracks addObjectsFromArray:tracks];
+        [self refreshUIState];
+        [self hideProgressOverlay];
+        NSUInteger failed = urls.count - tracks.count;
+        if (failed) {
+            NSString *message = [NSString stringWithFormat:@"%lu曲を追加しました。%lu件のファイルを読み込めませんでした。",
+                                 (unsigned long)tracks.count, (unsigned long)failed];
+            [MIIslandToast showType:tracks.count ? MIIslandToastTypeWarning : MIIslandToastTypeError
+                              title:tracks.count ? @"一部のファイルをスキップしました" : @"曲を追加できませんでした"
+                            message:message];
+        }
         return;
     }
 
-    [self showProgressWithHeader:@"読み込み中" count:@"" title:@"曲情報を解析しています..." fraction:-1.0f];
+    NSURL *source = urls[index];
+    [self showProgressWithHeader:@"読み込み中"
+                           count:[NSString stringWithFormat:@"%lu / %lu", (unsigned long)(index + 1), (unsigned long)urls.count]
+                           title:source.lastPathComponent
+                        fraction:(float)index / (float)urls.count];
 
-    NSMutableArray<id> *slots = [NSMutableArray arrayWithCapacity:urls.count];
-    for (NSUInteger i = 0; i < urls.count; i++) {
-        [slots addObject:[NSNull null]];
-    }
+    dispatch_async(self.workQueue, ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *directory = [[MIMediaBridge stagingDirectory] stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSURL *destination = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:source.lastPathComponent]];
+        void (^finish)(MITrackMetadata *) = ^(MITrackMetadata *track) {
+            if (!track) [fm removeItemAtPath:directory error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (track) [tracks addObject:track];
+                [self loadPickedURLs:urls atIndex:index + 1 loadedTracks:tracks];
+            });
+        };
 
-    dispatch_group_t grp = dispatch_group_create();
-    __block NSUInteger failReadCount = 0;
-    NSLock *lock = [[NSLock alloc] init];
-
-    for (NSUInteger i = 0; i < urls.count; i++) {
-        NSURL *pickedURL = urls[i];
-        NSString *subDir = [batchDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%lu", (unsigned long)i]];
-        [fm createDirectoryAtPath:subDir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *stagedPath = [subDir stringByAppendingPathComponent:pickedURL.lastPathComponent];
-
-        NSError *copyErr = nil;
-        if (![fm copyItemAtURL:pickedURL toURL:[NSURL fileURLWithPath:stagedPath] error:&copyErr]) {
-            [lock lock];
-            failReadCount++;
-            [lock unlock];
-            continue;
+        if (![fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil] ||
+            ![fm copyItemAtURL:source toURL:destination error:nil]) {
+            finish(nil);
+            return;
         }
-
-        NSURL *stagedURL = [NSURL fileURLWithPath:stagedPath];
-        dispatch_group_enter(grp);
-        [MIMediaBridge readAudioMetadataAtURL:stagedURL completion:^(MITrackMetadata *meta, NSString *warning, NSError *error) {
+        [MIMediaBridge readAudioMetadataAtURL:destination completion:^(MITrackMetadata *meta, NSString *warning, NSError *error) {
             (void)warning;
-            [lock lock];
-            if (meta && !error) {
-                slots[i] = meta;
-            } else {
-                failReadCount++;
-            }
-            [lock unlock];
-            dispatch_group_leave(grp);
+            finish(error ? nil : meta);
         }];
-    }
-
-    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-        [self hideProgressOverlay];
-        NSUInteger addedCount = 0;
-        for (id obj in slots) {
-            if ([obj isKindOfClass:[MITrackMetadata class]]) {
-                [self.queuedTracks addObject:(MITrackMetadata *)obj];
-                addedCount++;
-            }
-        }
-        [self refreshUIState];
-
-        if (failReadCount > 0) {
-            NSString *msg = (addedCount > 0)
-                ? [NSString stringWithFormat:@"%lu曲を追加しましたが、%lu個のファイルは読み込めませんでした。",
-                   (unsigned long)addedCount, (unsigned long)failReadCount]
-                : @"選択されたファイルを読み込めませんでした。";
-            [MIIslandToast showType:(addedCount > 0 ? MIIslandToastTypeWarning : MIIslandToastTypeError)
-                              title:@"一部のファイルをスキップしました"
-                            message:msg];
-        }
     });
 }
 
@@ -638,11 +810,22 @@
     return (NSInteger)self.queuedTracks.count;
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
     (void)tableView;
     (void)section;
     if (!self.queuedTracks.count) return nil;
-    return [NSString stringWithFormat:@"選択中の曲（%lu曲・タップで編集）", (unsigned long)self.queuedTracks.count];
+    UILabel *label = [[UILabel alloc] init];
+    label.text = [NSString stringWithFormat:@"取り込みリスト（%lu曲）", (unsigned long)self.queuedTracks.count];
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    label.textColor = [UIColor secondaryLabelColor];
+    label.adjustsFontForContentSizeCategory = YES;
+    label.numberOfLines = 0;
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[label, self.selectionButton]];
+    header.spacing = 8.0;
+    header.alignment = UIStackViewAlignmentCenter;
+    [self.selectionButton setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [header.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
+    return header;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -653,20 +836,29 @@
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.selectingTracks) {
+        [self updateSelectionControls];
+        return;
+    }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSUInteger idx = (NSUInteger)indexPath.row;
     MITrackMetadata *track = self.queuedTracks[idx];
     __weak typeof(self) weakSelf = self;
     MITrackEditorViewController *editor = [[MITrackEditorViewController alloc] initWithTrack:track onSave:^(MITrackMetadata *updatedTrack) {
-        weakSelf.queuedTracks[idx] = updatedTrack;
+        (void)updatedTrack;
         [weakSelf.tableView reloadData];
     }];
     [self.navigationController pushViewController:editor animated:YES];
 }
 
+- (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.selectingTracks) [self updateSelectionControls];
+}
+
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
 trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
+    if (self.selectingTracks) return nil;
     UIContextualAction *removeAction = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
                                                                                title:@"除外"
                                                                              handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {

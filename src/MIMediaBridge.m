@@ -361,17 +361,19 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
 
         if ([asset statusOfValueForKey:@"commonMetadata" error:nil] == AVKeyValueStatusLoaded) {
             for (AVMetadataItem *item in asset.commonMetadata) {
-                if ([item.identifier isEqualToString:AVMetadataCommonIdentifierTitle] && !title.length) {
+                // ID3 items retain their original identifiers even in commonMetadata.
+                AVMetadataKey key = item.commonKey;
+                if ([key isEqualToString:AVMetadataCommonKeyTitle] && !title.length) {
                     title = item.stringValue;
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierArtist] && !artist.length) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyArtist] && !artist.length) {
                     artist = item.stringValue;
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierAlbumName] && !album.length) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyAlbumName] && !album.length) {
                     album = item.stringValue;
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierType] && !genre.length) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyType] && !genre.length) {
                     genre = item.stringValue;
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierCreationDate] && year == 0) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyCreationDate] && year == 0) {
                     year = [self extractFourDigitYearFromMetadataItem:item];
-                } else if ([item.identifier isEqualToString:AVMetadataCommonIdentifierArtwork] && !rawArtwork.length) {
+                } else if ([key isEqualToString:AVMetadataCommonKeyArtwork] && !rawArtwork.length) {
                     rawArtwork = MIExtractRawImageDataFromMetadataItem(item);
                 }
             }
@@ -437,21 +439,20 @@ static NSData * _Nullable MIExtractRawImageDataFromMetadataItem(AVMetadataItem *
         NSData *normalizedArt = [self normalizeArtworkImageData:rawArtwork];
 
         [asset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *trackErr) {
-            (void)trackErr;
-            double bitRate = 0.0;
-            double sampleRate = 0.0;
             AVAssetTrack *audioTrack = tracks.firstObject;
-            if (audioTrack) {
-                if (audioTrack.estimatedDataRate > 0) {
-                    bitRate = (double)audioTrack.estimatedDataRate;
-                }
-                for (id descObj in audioTrack.formatDescriptions) {
-                    CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)descObj;
-                    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
-                    if (asbd && asbd->mSampleRate > 0) {
-                        sampleRate = asbd->mSampleRate;
-                        break;
-                    }
+            if (!audioTrack) {
+                NSError *error = trackErr ?: MIBridgeError(EINVAL, @"音声トラックが見つかりません。");
+                if (completion) completion(nil, warning, error);
+                return;
+            }
+            double bitRate = MAX(0.0, audioTrack.estimatedDataRate);
+            double sampleRate = 0.0;
+            for (id descObj in audioTrack.formatDescriptions) {
+                CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)descObj;
+                const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+                if (asbd && asbd->mSampleRate > 0) {
+                    sampleRate = asbd->mSampleRate;
+                    break;
                 }
             }
             if (bitRate <= 0.0 && durationSec > 0.0 && fileSize > 0) {
