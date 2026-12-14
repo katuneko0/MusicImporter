@@ -107,7 +107,7 @@ cp -R "$PROJ/tests" "$B/srczip/MusicImporter/"
 mkdir -p "$B/srczip/MusicImporter/vendor/hotd0g"
 (cd "$PROJ/vendor/hotd0g" && tar --exclude='.git' -cf - .) | (cd "$B/srczip/MusicImporter/vendor/hotd0g" && tar -xf -)
 
-for f in build.sh build-youtube.sh README.md LICENSE .gitignore; do
+for f in build.sh build-youtube.sh build-files.sh README.md LICENSE .gitignore; do
   if [ -f "$PROJ/$f" ]; then
     cp "$PROJ/$f" "$B/srczip/MusicImporter/"
   fi
@@ -118,6 +118,7 @@ find "$B/srczip" -type d -exec chmod 0755 {} +
 find "$B/srczip" -type f -exec chmod 0644 {} +
 chmod 0755 "$B/srczip/MusicImporter/build.sh"
 chmod 0755 "$B/srczip/MusicImporter/build-youtube.sh"
+chmod 0755 "$B/srczip/MusicImporter/build-files.sh"
 chmod 0755 "$B/srczip/MusicImporter/tests/run_tests.sh"
 
 (cd "$B/srczip" && zip -qr "$PROJ/packages/MusicImporter-project.zip" MusicImporter)
