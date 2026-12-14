@@ -14,6 +14,7 @@ fi
 unzip -q packages/YouTubeAudio.zip -d "$work/audio"
 
 target=arm64-apple-ios16.0
+build=17
 sources=(main AppDelegate ViewController MITrackEditorViewController MIIslandToast MITypes MIMediaBridge MIAudioExporter MIHistoryManager MIFileHistoryViewController)
 for source in "${sources[@]}"; do
     xcrun --sdk iphoneos clang -target "$target" -fobjc-arc -O2 -Wall -Wextra \
@@ -29,10 +30,12 @@ cp Resources/Info.plist LICENSE assets/Icon*.png "$work/audio/"*.js "$work/audio
 plutil -remove NSSiriUsageDescription "$app/Info.plist"
 plutil -replace CFBundleIdentifier -string com.katuneko.musicimporter.files "$app/Info.plist"
 plutil -replace CFBundleDisplayName -string "MusicImporter Files" "$app/Info.plist"
-plutil -replace CFBundleVersion -string 16 "$app/Info.plist"
+plutil -replace CFBundleVersion -string "$build" "$app/Info.plist"
+plutil -replace CFBundleShortVersionString -string 1.0.2 "$app/Info.plist"
 plutil -insert CFBundleSupportedPlatforms -json '["iPhoneOS"]' "$app/Info.plist"
 plutil -lint "$app/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-(cd "$work" && zip -qr MusicImporter-Files-16.ipa Payload)
-mv "$work/MusicImporter-Files-16.ipa" packages/
+archive="MusicImporter-Files-$build.ipa"
+(cd "$work" && zip -qr "$archive" Payload)
+mv "$work/$archive" packages/

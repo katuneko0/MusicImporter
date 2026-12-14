@@ -11,7 +11,7 @@ iOS 16 以降で、YouTube の公開動画やローカルの曲を編集し、�
 3. 「ファイルに保存」で保存先を選びます。元の音声は保持されます。曲リストは一時的なもので、アプリを終了するとリセットされます。
 4. 「履歴」タブでは、保存した曲を曲名・アーティスト・アルバムで検索できます。同じアプリ内に旧版の履歴があれば自動表示し、別に保管した `import-history.plist` も「履歴を読み込む」から追加できます。読み込まれるのは履歴の情報のみです。
 
-macOS と Xcode で `./build-files.sh` を実行すると、YouTubeKit を含む `packages/MusicImporter-Files-16.ipa` が生成されます。実機へのインストールには開発署名が必要です。Files 版の Bundle ID は `com.katuneko.musicimporter.files` です。上書き時には署名チームと Bundle ID を揃えてください。
+macOS と Xcode で `./build-files.sh` を実行すると、YouTubeKit を含む `packages/MusicImporter-Files-<ビルド番号>.ipa` が生成されます。実機へのインストールには開発署名が必要です。Files 版の Bundle ID は `com.katuneko.musicimporter.files` です。上書き時には署名チームと Bundle ID を揃えてください。
 
 ## オリジナル版
 
