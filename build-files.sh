@@ -14,7 +14,7 @@ fi
 unzip -q packages/YouTubeAudio.zip -d "$work/audio"
 
 target=arm64-apple-ios16.0
-build=18
+build=19
 sources=(main AppDelegate ViewController MITrackEditorViewController MIIslandToast MITypes MIMediaBridge MIAudioExporter MIHistoryManager MIFileHistoryViewController)
 for source in "${sources[@]}"; do
     xcrun --sdk iphoneos clang -target "$target" -fobjc-arc -O2 -Wall -Wextra \
@@ -32,7 +32,7 @@ plutil -insert NSAppleMusicUsageDescription -string "以前取り込んだ曲を
 plutil -replace CFBundleIdentifier -string com.katuneko.musicimporter.files "$app/Info.plist"
 plutil -replace CFBundleDisplayName -string "MusicImporter Files" "$app/Info.plist"
 plutil -replace CFBundleVersion -string "$build" "$app/Info.plist"
-plutil -replace CFBundleShortVersionString -string 1.0.2 "$app/Info.plist"
+plutil -replace CFBundleShortVersionString -string 1.0.3 "$app/Info.plist"
 plutil -insert CFBundleSupportedPlatforms -json '["iPhoneOS"]' "$app/Info.plist"
 plutil -lint "$app/Info.plist"
 codesign --force --sign - "$app"

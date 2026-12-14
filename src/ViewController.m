@@ -172,7 +172,7 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"MusicImporter";
+    self.navigationItem.title = @"MusicImporter";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
 
     self.queuedTracks = [NSMutableArray array];
@@ -241,34 +241,33 @@
     // Bottom Action Bar (shown when tracks >= 1)
     self.bottomBarView = [[UIView alloc] init];
     self.bottomBarView.translatesAutoresizingMaskIntoConstraints = NO;
-    self.bottomBarView.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-
-    UIView *topLine = [[UIView alloc] init];
-    topLine.translatesAutoresizingMaskIntoConstraints = NO;
-    topLine.backgroundColor = [UIColor separatorColor];
-    [self.bottomBarView addSubview:topLine];
-
     UIButtonConfiguration *addCfg = [UIButtonConfiguration tintedButtonConfiguration];
+    UIButtonConfiguration *impCfg = [UIButtonConfiguration filledButtonConfiguration];
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+    if (@available(iOS 26.0, *)) {
+        addCfg = [UIButtonConfiguration glassButtonConfiguration];
+        impCfg = [UIButtonConfiguration prominentGlassButtonConfiguration];
+    }
+#endif
+    for (UIButtonConfiguration *config in @[addCfg, impCfg]) {
+        config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        config.imagePadding = 7;
+        config.contentInsets = NSDirectionalEdgeInsetsMake(14, 10, 14, 10);
+    }
+    UIButtonConfiguration *cancelCfg = [addCfg copy];
     addCfg.title = @"ファイル追加";
     addCfg.image = [UIImage systemImageNamed:@"folder.badge.plus"];
-    addCfg.imagePadding = 6;
-    addCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
-    addCfg.contentInsets = NSDirectionalEdgeInsetsMake(12, 12, 12, 12);
     self.bottomPickButton = [UIButton buttonWithConfiguration:addCfg primaryAction:nil];
     self.bottomPickButton.titleLabel.adjustsFontSizeToFitWidth = YES;
     self.bottomPickButton.titleLabel.minimumScaleFactor = 0.75;
     [self.bottomPickButton addTarget:self action:@selector(onTapPickFiles:) forControlEvents:UIControlEventTouchUpInside];
 
-    UIButtonConfiguration *impCfg = [UIButtonConfiguration filledButtonConfiguration];
 #if MI_FILES_ONLY
     impCfg.title = @"ファイルに保存";
     impCfg.image = [UIImage systemImageNamed:@"square.and.arrow.down"];
-    impCfg.imagePadding = 6;
 #else
     impCfg.title = @"すべてインポート";
 #endif
-    impCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
-    impCfg.contentInsets = NSDirectionalEdgeInsetsMake(12, 12, 12, 12);
     self.importAllButton = [UIButton buttonWithConfiguration:impCfg primaryAction:nil];
     self.importAllButton.titleLabel.adjustsFontSizeToFitWidth = YES;
     self.importAllButton.titleLabel.minimumScaleFactor = 0.75;
@@ -277,7 +276,6 @@
     self.selectionButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.selectionButton addTarget:self action:@selector(onTapSelection) forControlEvents:UIControlEventTouchUpInside];
 
-    UIButtonConfiguration *cancelCfg = [UIButtonConfiguration tintedButtonConfiguration];
     cancelCfg.title = @"キャンセル";
     self.cancelSelectionButton = [UIButton buttonWithConfiguration:cancelCfg primaryAction:nil];
     [self.cancelSelectionButton addTarget:self action:@selector(endSelection) forControlEvents:UIControlEventTouchUpInside];
@@ -292,7 +290,7 @@
     barStack.translatesAutoresizingMaskIntoConstraints = NO;
     barStack.axis = UILayoutConstraintAxisHorizontal;
     barStack.distribution = UIStackViewDistributionFillEqually;
-    barStack.spacing = 10.0;
+    barStack.spacing = 12.0;
     [self.bottomBarView addSubview:barStack];
     [self.view addSubview:self.bottomBarView];
 
@@ -437,14 +435,11 @@
         [self.bottomBarView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [self.bottomBarView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
 
-        [topLine.topAnchor constraintEqualToAnchor:self.bottomBarView.topAnchor],
-        [topLine.leadingAnchor constraintEqualToAnchor:self.bottomBarView.leadingAnchor],
-        [topLine.trailingAnchor constraintEqualToAnchor:self.bottomBarView.trailingAnchor],
-        [topLine.heightAnchor constraintEqualToConstant:0.5],
-
         [barStack.topAnchor constraintEqualToAnchor:self.bottomBarView.topAnchor constant:12.0],
-        [barStack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16.0],
-        [barStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16.0],
+        [barStack.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [barStack.widthAnchor constraintLessThanOrEqualToConstant:580.0],
+        [barStack.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-40.0],
+        [barStack.heightAnchor constraintGreaterThanOrEqualToConstant:48.0],
         [barStack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12.0],
 
         [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
@@ -479,16 +474,28 @@
         [pStack.bottomAnchor constraintEqualToAnchor:pCard.bottomAnchor constant:-20.0],
         [self.progressBar.widthAnchor constraintEqualToAnchor:pStack.widthAnchor]
     ]];
+    NSLayoutConstraint *barWidth = [barStack.widthAnchor constraintEqualToAnchor:safe.widthAnchor constant:-40.0];
+    barWidth.priority = UILayoutPriorityDefaultHigh;
+    barWidth.active = YES;
 }
 
 - (void)refreshUIState {
     BOOL hasTracks = (self.queuedTracks.count > 0);
+    BOOL reveal = self.bottomBarView.hidden && hasTracks && !UIAccessibilityIsReduceMotionEnabled();
     self.emptyStateView.hidden = hasTracks;
     self.tableView.hidden = !hasTracks;
     self.bottomBarView.hidden = !hasTracks;
     self.importAllButton.enabled = hasTracks;
     [self updateSelectionControls];
     [self.tableView reloadData];
+    if (reveal) {
+        self.bottomBarView.alpha = 0;
+        self.bottomBarView.transform = CGAffineTransformMakeTranslation(0, 12);
+        [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction animations:^{
+            self.bottomBarView.alpha = 1;
+            self.bottomBarView.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
 }
 
 #pragma mark - Queue selection
@@ -562,9 +569,8 @@
     self.progressCountLabel.hidden = (countText.length == 0);
     self.progressTitleLabel.text = titleText ?: @"";
     self.progressBar.hidden = (fraction < 0.0f);
-    if (fraction >= 0.0f) {
-        self.progressBar.progress = fraction;
-    }
+    BOOL animate = !self.progressOverlay.hidden && fraction > self.progressBar.progress && !UIAccessibilityIsReduceMotionEnabled();
+    [self.progressBar setProgress:MAX(0, fraction) animated:animate];
     [self.progressSpinner startAnimating];
     self.progressOverlay.hidden = NO;
     self.tabBarController.tabBar.userInteractionEnabled = NO;
@@ -684,7 +690,9 @@
             } else {
                 [self.queuedTracks addObject:track];
                 [self refreshUIState];
-                [MIIslandToast showType:MIIslandToastTypeSuccess title:@"取り込みリストに追加しました" message:title];
+                NSString *size = [NSByteCountFormatter stringFromByteCount:track.fileSize countStyle:NSByteCountFormatterCountStyleFile];
+                [MIIslandToast showType:MIIslandToastTypeSuccess title:@"音声のダウンロード完了"
+                                message:[NSString stringWithFormat:@"%@  ·  %@", size, title]];
             }
             self.download = nil;
             [self hideProgressOverlay];
@@ -992,7 +1000,7 @@
     __weak typeof(self) weakSelf = self;
     MITrackEditorViewController *editor = [[MITrackEditorViewController alloc] initWithTrack:track onSave:^(MITrackMetadata *updatedTrack) {
         (void)updatedTrack;
-        [weakSelf.tableView reloadData];
+        [weakSelf.tableView reconfigureRowsAtIndexPaths:@[indexPath]];
     }];
     editor.hidesBottomBarWhenPushed = YES;
     [self.navigationController pushViewController:editor animated:YES];

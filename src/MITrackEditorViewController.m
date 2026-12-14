@@ -14,6 +14,9 @@
 @interface MITrackEditorViewController () <UITextFieldDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate, AVAudioPlayerDelegate>
 @property (nonatomic, strong) AVAudioPlayer *player;
 @property (nonatomic, strong) UIButton *previewButton;
+@property (nonatomic, strong) UISlider *previewPosition;
+@property (nonatomic, strong) UILabel *elapsedLabel;
+@property (nonatomic, strong) NSTimer *previewTimer;
 @property (nonatomic, copy) NSArray<MITrackMetadata *> *tracks;
 @property (nonatomic, assign) BOOL batchEditing;
 @property (nonatomic, copy) void (^onSave)(void);
@@ -253,7 +256,7 @@
     pickCfg.title = @"画像を選ぶ";
     pickCfg.image = [UIImage systemImageNamed:@"photo"];
     pickCfg.imagePadding = 6;
-    pickCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    pickCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     self.artworkButton = [UIButton buttonWithConfiguration:pickCfg primaryAction:nil];
     [self.artworkButton addTarget:self action:@selector(onTapArtwork:) forControlEvents:UIControlEventTouchUpInside];
 
@@ -278,12 +281,36 @@
         ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
     artStack.alignment = UIStackViewAlignmentCenter;
     artStack.spacing = 16;
-    [artCard addSubview:artStack];
+    UIStackView *artContents = [[UIStackView alloc] initWithArrangedSubviews:@[artStack]];
+    artContents.axis = UILayoutConstraintAxisVertical;
+    artContents.spacing = 12;
+    artContents.translatesAutoresizingMaskIntoConstraints = NO;
+    if (!self.batchEditing) {
+        self.previewPosition = [UISlider new];
+        self.previewPosition.accessibilityLabel = @"試聴位置";
+        self.previewPosition.maximumValue = self.tracks.firstObject.durationSeconds;
+        self.previewPosition.enabled = self.previewPosition.maximumValue > 0;
+        [self.previewPosition addTarget:self action:@selector(seekPreview) forControlEvents:UIControlEventValueChanged];
+        self.elapsedLabel = [UILabel new];
+        self.elapsedLabel.text = @"0:00";
+        UILabel *length = [UILabel new];
+        length.text = MIPlaybackTime(self.previewPosition.maximumValue);
+        for (UILabel *label in @[self.elapsedLabel, length]) {
+            label.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightMedium];
+            label.textColor = UIColor.secondaryLabelColor;
+            [label setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        }
+        UIStackView *timeline = [[UIStackView alloc] initWithArrangedSubviews:@[self.elapsedLabel, self.previewPosition, length]];
+        timeline.spacing = 12;
+        timeline.alignment = UIStackViewAlignmentCenter;
+        [artContents addArrangedSubview:timeline];
+    }
+    [artCard addSubview:artContents];
     [NSLayoutConstraint activateConstraints:@[
-        [artStack.topAnchor constraintEqualToAnchor:artCard.topAnchor constant:16.0],
-        [artStack.leadingAnchor constraintEqualToAnchor:artCard.leadingAnchor constant:16.0],
-        [artStack.trailingAnchor constraintEqualToAnchor:artCard.trailingAnchor constant:-16.0],
-        [artStack.bottomAnchor constraintEqualToAnchor:artCard.bottomAnchor constant:-14.0]
+        [artContents.topAnchor constraintEqualToAnchor:artCard.topAnchor constant:16.0],
+        [artContents.leadingAnchor constraintEqualToAnchor:artCard.leadingAnchor constant:16.0],
+        [artContents.trailingAnchor constraintEqualToAnchor:artCard.trailingAnchor constant:-16.0],
+        [artContents.bottomAnchor constraintEqualToAnchor:artCard.bottomAnchor constant:-14.0]
     ]];
     [rootStack addArrangedSubview:artCard];
 
@@ -428,17 +455,37 @@
     [self.scrollView scrollRectToVisible:CGRectInset(rect, 0, -36) animated:YES];
 }
 
+static NSString *MIPlaybackTime(double seconds) {
+    long total = lround(seconds);
+    return [NSString stringWithFormat:@"%ld:%02ld", total / 60, total % 60];
+}
+
+- (void)seekPreview {
+    self.player.currentTime = self.previewPosition.value;
+    self.elapsedLabel.text = MIPlaybackTime(self.previewPosition.value);
+}
+
+- (void)updatePlaybackPosition {
+    if (self.previewPosition.tracking) return;
+    self.previewPosition.value = self.player.currentTime;
+    self.elapsedLabel.text = MIPlaybackTime(self.player.currentTime);
+}
+
 - (void)updatePreviewButton {
     UIButtonConfiguration *config = self.previewButton.configuration;
     config.image = [UIImage systemImageNamed:self.player.playing ? @"pause.fill" : @"play.fill"];
     config.title = self.player.playing ? @"一時停止" : @"試聴";
     config.imagePadding = 6;
+    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     self.previewButton.configuration = config;
 }
 
 - (void)pausePreview {
+    [self.previewTimer invalidate];
+    self.previewTimer = nil;
     if (!self.player) return;
     [self.player pause];
+    [self updatePlaybackPosition];
     [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
     [self updatePreviewButton];
 }
@@ -447,26 +494,46 @@
     if (self.player.playing) {
         [self pausePreview];
         return;
-    } else {
-        if (!self.player && self.tracks.firstObject.sourcePath.length) {
-            NSURL *url = [NSURL fileURLWithPath:self.tracks.firstObject.sourcePath];
-            self.player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:nil];
-            self.player.delegate = self;
-        }
-        AVAudioSession *session = AVAudioSession.sharedInstance;
-        if (!self.player || ![session setCategory:AVAudioSessionCategoryPlayback error:nil] ||
-            ![session setActive:YES error:nil] || ![self.player play]) {
-            [self pausePreview];
-            [MIIslandToast showType:MIIslandToastTypeError title:@"再生できませんでした" message:@"この音声は試聴できません。"];
-        }
     }
+    NSError *error = nil;
+    if (!self.player && self.tracks.firstObject.sourcePath.length) {
+        NSURL *url = [NSURL fileURLWithPath:self.tracks.firstObject.sourcePath];
+        self.player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&error];
+        self.player.delegate = self;
+        self.player.currentTime = self.previewPosition.value;
+    }
+    if (self.player.currentTime >= self.player.duration) self.player.currentTime = 0;
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    if (!self.player || ![session setCategory:AVAudioSessionCategoryPlayback error:&error] ||
+        ![session setActive:YES error:&error] || ![self.player play]) {
+        [self pausePreview];
+        [MIIslandToast showType:MIIslandToastTypeError title:@"再生できませんでした"
+                        message:error.localizedDescription ?: @"音声出力先を確認してください。"];
+        return;
+    }
+    if (session.outputVolume == 0) {
+        [MIIslandToast showType:MIIslandToastTypeWarning title:@"再生音量がゼロです" message:@"音量を上げてください。"];
+    }
+    [self.previewTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.previewTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(__unused NSTimer *timer) {
+        if (weakSelf.player.playing) [weakSelf updatePlaybackPosition];
+        else [weakSelf pausePreview];
+    }];
     [self updatePreviewButton];
 }
 
 - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
-    (void)flag;
     player.currentTime = 0;
     [self pausePreview];
+    if (!flag) [MIIslandToast showType:MIIslandToastTypeError title:@"試聴が中断されました" message:@"音声を最後まで再生できませんでした。"];
+}
+
+- (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)player error:(NSError *)error {
+    if (player != self.player) return;
+    [self pausePreview];
+    self.player = nil;
+    [MIIslandToast showType:MIIslandToastTypeError title:@"音声を読み取れませんでした" message:error.localizedDescription ?: @"もう一度取得してください。"];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {

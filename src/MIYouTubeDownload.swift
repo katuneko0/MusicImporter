@@ -95,24 +95,20 @@ public final class MIYouTubeDownload: NSObject {
         let displayTitle = title.isEmpty ? id : title
         try Task.checkCancellation()
         await MainActor.run { progress(displayTitle, -1) }
+        async let artwork = thumbnail(from: metadata?.thumbnail?.url)
         try await stream.waitUntilAvailable()
 
-        let observer = AudioProgress { fraction in progress(displayTitle, fraction) }
-        let session = URLSession(configuration: .ephemeral, delegate: observer, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let (temporary, response) = try await session.download(from: stream.url)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
-              ["audio/mp4", "audio/x-m4a", "application/octet-stream"].contains(response.mimeType ?? "") else {
-            throw YouTubeKitError.videoUnavailable
-        }
-        try Task.checkCancellation()
-        let artwork = await thumbnail(from: metadata?.thumbnail?.url)
-        try Task.checkCancellation()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let destination = directory.appendingPathComponent(UUID().uuidString + ".m4a")
-        try FileManager.default.moveItem(at: temporary, to: destination)
-        return (destination, displayTitle, artwork)
+        do {
+            try await AudioTransfer.download(stream.url, to: destination) { progress(displayTitle, $0) }
+            let image = await artwork
+            try Task.checkCancellation()
+            return (destination, displayTitle, image)
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
     }
 
     private static func thumbnail(from url: URL?) async -> Data? {
@@ -121,6 +117,106 @@ public final class MIYouTubeDownload: NSObject {
               (response as? HTTPURLResponse)?.statusCode == 200,
               response.mimeType?.hasPrefix("image/") == true else { return nil }
         return data
+    }
+}
+
+enum AudioTransfer {
+    private static let chunkSize = 512 * 1024
+    private enum RangeError: Error { case unsupported }
+
+    static func download(_ url: URL, to destination: URL, progress: @escaping (Float) -> Void) async throws {
+        let observer = AudioProgress(update: progress)
+        let session = URLSession(configuration: .ephemeral, delegate: observer, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        do {
+            try await downloadParts(url, to: destination, using: session, observer: observer)
+        } catch RangeError.unsupported {
+            try Task.checkCancellation()
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            let (file, response) = try await session.download(from: url)
+            defer { try? FileManager.default.removeItem(at: file) }
+            try acceptFullFile(file, response: response, to: destination)
+        }
+    }
+
+    private static func acceptFullFile(_ file: URL, response: URLResponse, to destination: URL) throws {
+        guard (response as? HTTPURLResponse)?.statusCode == 200, isAudio(response),
+              let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0,
+              response.expectedContentLength < 0 || size == response.expectedContentLength else {
+            throw YouTubeKitError.videoUnavailable
+        }
+        try FileManager.default.moveItem(at: file, to: destination)
+    }
+
+    private static func isAudio(_ response: URLResponse) -> Bool {
+        ["audio/mp4", "audio/x-m4a", "application/octet-stream"].contains(response.mimeType ?? "")
+    }
+
+    private static func request(_ url: URL, offset: Int, count: Int) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.setValue("bytes=\(offset)-\(offset + count - 1)", forHTTPHeaderField: "Range")
+        return request
+    }
+
+    private static func validate(_ response: URLResponse, offset: Int, count: Int, total: Int) throws {
+        let expected = "bytes \(offset)-\(offset + count - 1)/\(total)"
+        guard let http = response as? HTTPURLResponse, http.statusCode == 206, isAudio(http),
+              http.value(forHTTPHeaderField: "Content-Range") == expected else {
+            throw RangeError.unsupported
+        }
+    }
+
+    private static func downloadParts(_ url: URL, to destination: URL, using session: URLSession,
+                                      observer: AudioProgress) async throws {
+        // Probe with useful audio bytes. A server that ignores Range already sent the whole file.
+        let (first, response) = try await session.download(for: request(url, offset: 0, count: chunkSize))
+        defer { try? FileManager.default.removeItem(at: first) }
+        guard let http = response as? HTTPURLResponse else { throw YouTubeKitError.videoUnavailable }
+        if http.statusCode == 200 {
+            try acceptFullFile(first, response: response, to: destination)
+            return
+        }
+        guard let header = http.value(forHTTPHeaderField: "Content-Range"),
+              let length = header.split(separator: "/").last, let total = Int(length), total > 0 else {
+            throw RangeError.unsupported
+        }
+        let firstSize = min(chunkSize, total)
+        try validate(http, offset: 0, count: firstSize, total: total)
+        guard try first.resourceValues(forKeys: [.fileSizeKey]).fileSize == firstSize else { throw RangeError.unsupported }
+        try FileManager.default.moveItem(at: first, to: destination)
+        await observer.report(Float(firstSize) / Float(total))
+        guard total > firstSize else { return }
+
+        let output = try FileHandle(forWritingTo: destination)
+        defer { try? output.close() }
+        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            var next = firstSize
+            var completed = firstSize
+            while completed < total {
+                try Task.checkCancellation()
+                // Schedule at most four chunks ahead. Only the parent writes to the file.
+                while next < total && next - completed < 4 * chunkSize {
+                    let offset = next
+                    let count = min(chunkSize, total - offset)
+                    next += count
+                    group.addTask {
+                        let (file, response) = try await session.download(for: request(url, offset: offset, count: count))
+                        defer { try? FileManager.default.removeItem(at: file) }
+                        try validate(response, offset: offset, count: count, total: total)
+                        guard try file.resourceValues(forKeys: [.fileSizeKey]).fileSize == count else { throw RangeError.unsupported }
+                        return (offset, try Data(contentsOf: file))
+                    }
+                }
+                guard let (offset, data) = try await group.next() else { throw RangeError.unsupported }
+                try output.seek(toOffset: UInt64(offset))
+                try output.write(contentsOf: data)
+                completed += data.count
+                let fraction = Float(completed) / Float(total)
+                await observer.report(fraction)
+            }
+        }
     }
 }
 
@@ -133,18 +229,21 @@ private final class AudioProgress: NSObject, URLSessionTaskDelegate, @unchecked 
         self.update = update
     }
 
+    @MainActor func report(_ fraction: Float) {
+        let percent = Int(fraction * 100)
+        guard percent > lastPercent else { return }
+        lastPercent = percent
+        update(fraction)
+    }
+
     func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
         // Async downloads use a completion handler, which suppresses didWriteData.
-        observation = task.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] progress, _ in
-            guard !progress.isIndeterminate else { return }
+        // A partial response contributes to the aggregate reported by AudioTransfer.
+        if let range = task.originalRequest?.value(forHTTPHeaderField: "Range"), !range.hasPrefix("bytes=0-") { return }
+        observation = task.progress.observe(\.fractionCompleted, options: [.new]) { [weak self, weak task] progress, _ in
+            guard !progress.isIndeterminate, (task?.response as? HTTPURLResponse)?.statusCode == 200 else { return }
             let fraction = Float(progress.fractionCompleted)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let percent = Int(fraction * 100)
-                guard percent > self.lastPercent else { return }
-                self.lastPercent = percent
-                self.update(fraction)
-            }
+            DispatchQueue.main.async { self?.report(fraction) }
         }
     }
 }
